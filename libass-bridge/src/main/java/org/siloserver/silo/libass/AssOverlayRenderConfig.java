@@ -48,7 +48,7 @@ public final class AssOverlayRenderConfig {
     public static final int MAX_PIXELS_1080P = 1920 * 1080;
 
     private static final long LOW_RAM_TOTAL_BYTES_CEILING = 2_500_000_000L;
-    private static final long MID_RAM_TOTAL_BYTES_CEILING = 5_500_000_000L;
+    private static final long MID_RAM_TOTAL_BYTES_CEILING = 4_800_000_000L;
     private static final int LOW_RAM_HEAP_MB_CEILING = 192;
     private static final int MID_RAM_HEAP_MB_CEILING = 384;
 
@@ -59,10 +59,10 @@ public final class AssOverlayRenderConfig {
             /* maxRenderPixels= */ MAX_PIXELS_720P,
             /* prerenderLookaheadUs= */ 350_000L,
             /* maxQueueBytes= */ 8L * 1024L * 1024L,
-            /* maxSingleFontBytes= */ 24 * 1024 * 1024,
+            /* maxSingleFontBytes= */ 32 * 1024 * 1024,
             /* maxOverallFontBytes= */ 64L * 1024L * 1024L,
-            /* maxInlineFontBytes= */ 48L * 1024L * 1024L,
-            /* maxAssSidecarBytes= */ 256L * 1024L * 1024L
+            /* maxInlineFontBytes= */ 64L * 1024L * 1024L,
+            /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
     );
 
     private static final AssOverlayRenderConfig MID_CONFIG = new AssOverlayRenderConfig(
@@ -72,10 +72,10 @@ public final class AssOverlayRenderConfig {
             /* maxRenderPixels= */ MAX_PIXELS_1080P,
             /* prerenderLookaheadUs= */ 450_000L,
             /* maxQueueBytes= */ 16L * 1024L * 1024L,
-            /* maxSingleFontBytes= */ 32 * 1024 * 1024,
-            /* maxOverallFontBytes= */ 128L * 1024L * 1024L,
-            /* maxInlineFontBytes= */ 96L * 1024L * 1024L,
-            /* maxAssSidecarBytes= */ 256L * 1024L * 1024L
+            /* maxSingleFontBytes= */ 48 * 1024 * 1024,
+            /* maxOverallFontBytes= */ 160L * 1024L * 1024L,
+            /* maxInlineFontBytes= */ 144L * 1024L * 1024L,
+            /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
     );
 
     private static final AssOverlayRenderConfig HIGH_CONFIG = new AssOverlayRenderConfig(
@@ -85,10 +85,10 @@ public final class AssOverlayRenderConfig {
             /* maxRenderPixels= */ MAX_PIXELS_1080P,
             /* prerenderLookaheadUs= */ 500_000L,
             /* maxQueueBytes= */ 24L * 1024L * 1024L,
-            /* maxSingleFontBytes= */ 32 * 1024 * 1024,
-            /* maxOverallFontBytes= */ 192L * 1024L * 1024L,
-            /* maxInlineFontBytes= */ 160L * 1024L * 1024L,
-            /* maxAssSidecarBytes= */ 256L * 1024L * 1024L
+            /* maxSingleFontBytes= */ 64 * 1024 * 1024,
+            /* maxOverallFontBytes= */ 256L * 1024L * 1024L,
+            /* maxInlineFontBytes= */ 256L * 1024L * 1024L,
+            /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
     );
 
     private final Tier tier;

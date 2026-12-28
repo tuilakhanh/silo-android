@@ -56,6 +56,7 @@ import org.siloserver.silo.common.player.audio.DelayAudioProcessor
 import org.siloserver.silo.common.player.audio.DirectPassthroughAudioOutputProvider
 import org.siloserver.silo.common.player.audio.HdmiSinkDtsSupport
 import org.siloserver.silo.common.player.audio.PassthroughSuppressingAudioSink
+import org.siloserver.silo.common.player.subtitle.AssSidecarDiskCache
 import org.siloserver.silo.common.player.subtitle.OffsetSubtitleParserFactory
 import org.siloserver.silo.common.player.subtitle.PgsSupExtractor
 import org.siloserver.silo.common.player.subtitle.SecondarySubtitleLoader
@@ -255,6 +256,10 @@ class SiloPlayerFactory(
     private val subtitleFonts = SubtitleFontBundleLoader(sidecarDataSourceFactory) {
         libassBridge.fontReceiver()::addFont
     }
+
+    private val assSidecarDiskCache = AssSidecarDiskCache(
+        cacheRoot = java.io.File(context.cacheDir, "silo-ass-sidecar-cache"),
+    )
 
     /** Whether the mounted subtitle is waiting for the fonts attached to its video. */
     val loadingSubtitleFonts: Flow<Boolean> = subtitleFonts.loading
@@ -582,6 +587,7 @@ class SiloPlayerFactory(
             dataSourceFactory = sidecarDataSourceFactory,
             subtitleFonts = subtitleFonts,
             libassBridge = libassBridge,
+            assSidecarDiskCache = assSidecarDiskCache,
             subtitleParserFactory = sidecarSubtitleParserFactory,
             subtitleOffsetProvider = subtitleOffsetHolder::getOffsetUs,
             loadErrorHandlingPolicy = mediaLoadErrorHandlingPolicy,
@@ -995,6 +1001,7 @@ class SiloPlayerFactory(
         private val dataSourceFactory: DataSource.Factory,
         private val subtitleFonts: SubtitleFontBundleLoader,
         private val libassBridge: LibassBridge,
+        private val assSidecarDiskCache: AssSidecarDiskCache,
         private val subtitleParserFactory: SubtitleParser.Factory,
         private val subtitleOffsetProvider: () -> Long,
         private var loadErrorHandlingPolicy: LoadErrorHandlingPolicy,
@@ -1134,9 +1141,11 @@ class SiloPlayerFactory(
                     ReplayableSubtitleDataSourceFactory(
                         upstreamFactory = dataSourceFactory,
                         maxBytes = minOf(MAX_ASS_SUBTITLE_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),
-                        inlineFontStripperFactory = {
-                            libassBridge.newInlineFontStripper(MAX_SUBTITLE_BYTES)
+                        inlineFontStripperFactory = { cacheObserver ->
+                            libassBridge.newInlineFontStripper(MAX_ASS_STRIPPED_SCRIPT_BYTES, cacheObserver)
                         },
+                        diskCache = assSidecarDiskCache,
+                        cachedFontReceiverFactory = libassBridge::inlineFontReceiver,
                     )
                 } else {
                     ReplayableSubtitleDataSourceFactory(dataSourceFactory, maxBytes = MAX_SUBTITLE_BYTES)

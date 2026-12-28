@@ -1,6 +1,7 @@
 package org.siloserver.silo.common.player
 
 import android.net.Uri
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -10,6 +11,7 @@ import androidx.media3.datasource.TransferListener
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import org.siloserver.silo.common.io.checkedLimitedByteCount
+import org.siloserver.silo.common.player.subtitle.AssSidecarDiskCache
 import org.siloserver.silo.libass.LibassBridge
 
 /**
@@ -32,7 +34,9 @@ import org.siloserver.silo.libass.LibassBridge
 internal class ReplayableSubtitleDataSourceFactory(
     private val upstreamFactory: DataSource.Factory,
     private val maxBytes: Long = MAX_SUBTITLE_BYTES,
-    private val inlineFontStripperFactory: (() -> LibassBridge.InlineFontStreamStripper?)? = null,
+    private val inlineFontStripperFactory: ((LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)? = null,
+    private val diskCache: AssSidecarDiskCache? = null,
+    private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)? = null,
 ) : DataSource.Factory {
     private val cache = ReplayableSubtitleCache()
 
@@ -41,6 +45,8 @@ internal class ReplayableSubtitleDataSourceFactory(
         cache = cache,
         maxBytes = maxBytes,
         inlineFontStripperFactory = inlineFontStripperFactory,
+        diskCache = diskCache,
+        cachedFontReceiverFactory = cachedFontReceiverFactory,
     )
 }
 
@@ -60,7 +66,9 @@ private class ReplayableSubtitleDataSource(
     private val upstream: DataSource,
     private val cache: ReplayableSubtitleCache,
     private val maxBytes: Long,
-    private val inlineFontStripperFactory: (() -> LibassBridge.InlineFontStreamStripper?)?,
+    private val inlineFontStripperFactory: ((LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)?,
+    private val diskCache: AssSidecarDiskCache?,
+    private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)?,
 ) : DataSource {
     private var replay: ReplayableSubtitleEntry? = null
     private var replayPosition = 0
@@ -84,6 +92,7 @@ private class ReplayableSubtitleDataSource(
             return length
         }
 
+        val startNs = System.nanoTime()
         val declaredLength = upstream.open(dataSpec)
         upstreamOpen = true
         val resolvedUri = upstream.uri ?: dataSpec.uri
@@ -97,7 +106,51 @@ private class ReplayableSubtitleDataSource(
                     limitName = "subtitle",
                 )
             }
-            readAllFromUpstream()
+            val cachedHit = if (diskCache != null && cachedFontReceiverFactory != null) {
+                diskCache.tryLoad(
+                    uri = resolvedUri,
+                    responseHeaders = responseHeaders,
+                    declaredLength = declaredLength,
+                    fontReceiver = cachedFontReceiverFactory.invoke(),
+                )
+            } else {
+                null
+            }
+            if (cachedHit != null) {
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                Log.i(
+                    SUBTITLE_LOAD_TAG,
+                    "ASS disk cache HIT: skipped ${declaredLength / (1024 * 1024)} MiB wire download, " +
+                        "loaded ${cachedHit.fontCount} fonts (${cachedHit.fontBytes / (1024 * 1024)} MiB) + " +
+                        "${cachedHit.strippedScript.size / 1024} KiB script in ${elapsedMs}ms",
+                )
+                cachedHit.strippedScript
+            } else {
+                val writer = diskCache?.beginWrite(resolvedUri, responseHeaders, declaredLength)
+                try {
+                    val result = readAllFromUpstream(writer)
+                    writer?.commit(result.strippedBytes, result.wireBytes)
+                    if (inlineFontStripperFactory != null && result.wireBytes >= 4L * 1024L * 1024L) {
+                        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                        Log.i(
+                            SUBTITLE_LOAD_TAG,
+                            "ASS stream loaded: ${result.wireBytes / (1024 * 1024)} MiB wire -> " +
+                                "${result.strippedBytes.size / 1024} KiB script in ${elapsedMs}ms",
+                        )
+                    }
+                    result.strippedBytes
+                } catch (error: Throwable) {
+                    writer?.abort()
+                    if (inlineFontStripperFactory != null) {
+                        Log.w(
+                            SUBTITLE_LOAD_TAG,
+                            "ASS sidecar load failed (declaredLength=$declaredLength, maxBytes=$maxBytes)",
+                            error,
+                        )
+                    }
+                    throw error
+                }
+            }
         } finally {
             upstream.close()
             upstreamOpen = false
@@ -163,10 +216,19 @@ private class ReplayableSubtitleDataSource(
         return exposedLength
     }
 
-    private fun readAllFromUpstream(): ByteArray {
-        val stripper = inlineFontStripperFactory?.invoke()
+    private data class ReadResult(val strippedBytes: ByteArray, val wireBytes: Long)
+
+    private fun readAllFromUpstream(cacheWriter: AssSidecarDiskCache.Writer?): ReadResult {
+        val observer = cacheWriter?.let { writer ->
+            LibassBridge.FontReceiver { name, data ->
+                writer.onFontDecoded(name, data)
+                true
+            }
+        }
+        val stripper = inlineFontStripperFactory?.invoke(observer)
         val out = if (stripper == null) ByteArrayOutputStream() else null
-        val buffer = ByteArray(DEFAULT_SUBTITLE_READ_BUFFER_SIZE)
+        val bufferSize = if (stripper != null) ASS_SUBTITLE_READ_BUFFER_SIZE else DEFAULT_SUBTITLE_READ_BUFFER_SIZE
+        val buffer = ByteArray(bufferSize)
         var total = 0L
         while (true) {
             val read = upstream.read(buffer, 0, buffer.size)
@@ -185,7 +247,8 @@ private class ReplayableSubtitleDataSource(
                 }
             }
         }
-        return stripper?.finish() ?: out!!.toByteArray()
+        val bytes = stripper?.finish() ?: out!!.toByteArray()
+        return ReadResult(strippedBytes = bytes, wireBytes = total)
     }
 }
 
@@ -193,4 +256,6 @@ private class ReplayableSubtitleDataSource(
 private fun DataSpec.isWholeResourceFromStart(): Boolean =
     position == 0L && length == C.LENGTH_UNSET.toLong()
 
+private const val SUBTITLE_LOAD_TAG = "SiloAssSidecar"
 private const val DEFAULT_SUBTITLE_READ_BUFFER_SIZE = 16 * 1024
+private const val ASS_SUBTITLE_READ_BUFFER_SIZE = 128 * 1024

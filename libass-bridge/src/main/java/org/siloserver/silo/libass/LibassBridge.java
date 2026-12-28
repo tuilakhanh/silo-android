@@ -275,13 +275,30 @@ public final class LibassBridge {
      * buffering the full encoded file in JVM heap.
      */
     public InlineFontStreamStripper newInlineFontStripper(long maxStrippedScriptBytes) {
+        return newInlineFontStripper(maxStrippedScriptBytes, null);
+    }
+
+    /**
+     * Variant of {@link #newInlineFontStripper(long)} that also forwards each
+     * decoded inline font to {@code cacheObserver} (for local disk caching).
+     */
+    public InlineFontStreamStripper newInlineFontStripper(
+            long maxStrippedScriptBytes,
+            FontReceiver cacheObserver
+    ) {
         ManagedHandler current = currentHandler();
         if (!renderingSupported || current == null || current.isRetired()) return null;
         AssFontSession session = current.fontSession;
         long generation = session.currentMediaGeneration();
         AssInlineFontExtractor.StreamingExtractor extractor =
                 new AssInlineFontExtractor.StreamingExtractor(
-                        (name, data) -> session.addInlineFontIfCurrent(generation, name, data),
+                        (name, data) -> {
+                            boolean accepted = session.addInlineFontIfCurrent(generation, name, data);
+                            if (cacheObserver != null) {
+                                cacheObserver.addFont(name, data);
+                            }
+                            return accepted;
+                        },
                         session.maxSingleFontBytes(),
                         maxStrippedScriptBytes
                 );
@@ -295,6 +312,24 @@ public final class LibassBridge {
             public byte[] finish() throws IOException {
                 return extractor.finish();
             }
+        };
+    }
+
+    /**
+     * Returns a {@link FontReceiver} that feeds cached inline ASS fonts
+     * directly into the current session's inline font budget (bypassing
+     * {@code AssHandler.pendingFonts}).
+     */
+    public FontReceiver inlineFontReceiver() {
+        ManagedHandler current = currentHandler();
+        if (!renderingSupported || current == null || current.isRetired()) {
+            return (name, data) -> false;
+        }
+        AssFontSession session = current.fontSession;
+        long generation = session.currentMediaGeneration();
+        return (name, data) -> {
+            session.addInlineFontIfCurrent(generation, name, data);
+            return session.currentMediaGeneration() == generation;
         };
     }
 
