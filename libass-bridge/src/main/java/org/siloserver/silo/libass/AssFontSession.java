@@ -38,6 +38,16 @@ final class AssFontSession {
     interface NativeSink {
         void addFont(String name, byte[] data);
 
+        /**
+         * Adds a font straight to native libass without buffering in
+         * {@code AssHandler.pendingFonts}, used when an ASS subtitle track is
+         * definitely being loaded (inline {@code [Fonts]} or server font
+         * bundles) so 100+ MiB of decoded fonts never accumulate on the ART heap.
+         */
+        default void addFontDirectly(String name, byte[] data) {
+            addFont(name, data);
+        }
+
         boolean isNativeAssInitialized();
 
         void clearNativeFonts();
@@ -157,7 +167,7 @@ final class AssFontSession {
             if (expectedGeneration != mediaGeneration
                     || loadedBundleBytes + data.length > MAX_BUNDLE_FONT_BYTES
                     || !fitsOverallBudget(data.length)
-                    || !addIfNew(fingerprint, name, data)) {
+                    || !addIfNew(fingerprint, name, data, /* directToNative= */ true)) {
                 return false;
             }
             loadedBundleBytes += data.length;
@@ -177,7 +187,7 @@ final class AssFontSession {
             if (expectedGeneration != mediaGeneration
                     || loadedInlineBytes + data.length > maxInlineFontBytes
                     || !fitsOverallBudget(data.length)
-                    || !addIfNew(fingerprint, name, data)) {
+                    || !addIfNew(fingerprint, name, data, /* directToNative= */ true)) {
                 return false;
             }
             loadedInlineBytes += data.length;
@@ -204,8 +214,22 @@ final class AssFontSession {
 
     /** Call with {@link #lock} held. */
     private boolean addIfNew(FontFingerprint fingerprint, String name, byte[] data) {
+        return addIfNew(fingerprint, name, data, /* directToNative= */ false);
+    }
+
+    /** Call with {@link #lock} held. */
+    private boolean addIfNew(
+            FontFingerprint fingerprint,
+            String name,
+            byte[] data,
+            boolean directToNative
+    ) {
         if (retired.get() || loadedFonts.contains(fingerprint)) return false;
-        sink.addFont(name, data);
+        if (directToNative) {
+            sink.addFontDirectly(name, data);
+        } else {
+            sink.addFont(name, data);
+        }
         loadedFonts.add(fingerprint);
         hasFonts = true;
         return true;

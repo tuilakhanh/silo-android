@@ -130,4 +130,45 @@ public final class AssFontSessionTest {
         assertTrue(session.addBundleFontIfCurrent(gen, "e.ttf", new byte[2]));
         assertEquals(0L, session.remainingFontBudgetBytes());
     }
+
+    @Test
+    public void inlineAndBundleFontsUseDirectNativeSinkWhileContainerFontsStayLazy() {
+        int[] lazyCalls = new int[1];
+        int[] directCalls = new int[1];
+        AssFontSession.NativeSink sink = new AssFontSession.NativeSink() {
+            @Override
+            public void addFont(String name, byte[] data) {
+                lazyCalls[0]++;
+            }
+
+            @Override
+            public void addFontDirectly(String name, byte[] data) {
+                directCalls[0]++;
+            }
+
+            @Override
+            public boolean isNativeAssInitialized() {
+                return directCalls[0] > 0;
+            }
+
+            @Override
+            public void clearNativeFonts() {
+            }
+
+            @Override
+            public void release() {
+            }
+        };
+        AssFontSession session = new AssFontSession(sink);
+        long gen = session.currentMediaGeneration();
+
+        assertTrue(session.addFontIfCurrent(gen, "mkv.ttf", new byte[] {1, 2}));
+        assertEquals(1, lazyCalls[0]);
+        assertEquals(0, directCalls[0]);
+
+        assertTrue(session.addInlineFontIfCurrent(gen, "inline.ttf", new byte[] {3, 4}));
+        assertTrue(session.addBundleFontIfCurrent(gen, "bundle.ttf", new byte[] {5, 6}));
+        assertEquals(1, lazyCalls[0]);
+        assertEquals(2, directCalls[0]);
+    }
 }

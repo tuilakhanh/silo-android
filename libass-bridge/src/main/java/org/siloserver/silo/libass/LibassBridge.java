@@ -46,6 +46,7 @@ import java.util.function.Supplier;
 
 import io.github.peerless2012.ass.Ass;
 import io.github.peerless2012.ass.AssRender;
+import io.github.peerless2012.ass.AssTrack;
 import io.github.peerless2012.ass.media.AssHandler;
 import io.github.peerless2012.ass.media.AssHandlerConfig;
 import io.github.peerless2012.ass.media.extractor.AssMatroskaExtractor;
@@ -1147,6 +1148,7 @@ public final class LibassBridge {
         final AssHandler handler;
         final AssSubtitleParserFactory assFactory;
         final AssFontSession fontSession;
+        private volatile boolean nativeAssTouchedDirectly = false;
 
         private ManagedHandler(AssRenderType renderType, AssOverlayRenderConfig renderConfig) {
             AssHandlerConfig config = new AssHandlerConfig(
@@ -1163,18 +1165,42 @@ public final class LibassBridge {
                 }
 
                 @Override
+                public void addFontDirectly(String name, byte[] data) {
+                    nativeAssTouchedDirectly = true;
+                    handler.getAss().addFont(name, data);
+                }
+
+                @Override
                 public boolean isNativeAssInitialized() {
-                    return handler.hasTracks() || handler.getRender() != null;
+                    return nativeAssTouchedDirectly
+                            || handler.hasTracks()
+                            || handler.getRender() != null;
                 }
 
                 @Override
                 public void clearNativeFonts() {
+                    // Destroy any active ASS_Renderer (and its FreeType FT_Face
+                    // memory-font pointers) BEFORE ass_clear_fonts() frees
+                    // library->fontdata[i].data. Both release() and clearFont()
+                    // acquire Ass.lock, so any in-flight renderFrame() on the
+                    // prerender worker completes safely before fonts are freed
+                    // and any subsequent call on the stale AssRender returns null.
+                    AssRender oldRender = handler.getRender();
+                    if (oldRender != null) {
+                        oldRender.release();
+                    }
+                    AssTrack oldTrack = handler.getTrack();
+                    if (oldTrack != null) {
+                        oldTrack.release();
+                    }
                     handler.getAss().clearFont();
+                    nativeAssTouchedDirectly = false;
                 }
 
                 @Override
                 public void release() {
                     handler.release();
+                    nativeAssTouchedDirectly = false;
                 }
             }, renderConfig);
         }
