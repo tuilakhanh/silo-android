@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
 
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
@@ -32,12 +33,16 @@ import io.github.peerless2012.ass.media.AssHandler;
 final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHolder.Callback {
 
     private static final long TEARDOWN_TIMEOUT_MS = 1_500L;
+    private static final long BUFFERED_POSITION_POLL_MS = 250L;
 
     private final AssHandler assHandler;
     private final AssOverlayRenderConfig renderConfig;
     private final LongSupplier subtitleOffsetUs;
     private final Runnable onFatalGlFailure;
+    private final OverlayFrameStats stats = new OverlayFrameStats();
     private final AtomicLong lastVideoPtsUs = new AtomicLong(C.TIME_UNSET);
+    private final AtomicLong bufferedPositionUs = new AtomicLong(0L);
+    private final AtomicBoolean playing = new AtomicBoolean(false);
 
     private ExoPlayer attachedPlayer;
     private AssGlDisplayThread displayThread;
@@ -47,6 +52,23 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private float liftScale = 1f;
     private boolean overlayHidden = false;
     private boolean detached = false;
+    private boolean pollingBufferedPosition = false;
+
+    private final Runnable bufferedPositionPoller = new Runnable() {
+        @Override
+        public void run() {
+            ExoPlayer player = attachedPlayer;
+            if (detached || player == null || !playing.get()) {
+                pollingBufferedPosition = false;
+                return;
+            }
+            long bufferedMs = player.getBufferedPosition();
+            if (bufferedMs >= 0L) {
+                bufferedPositionUs.set(bufferedMs * 1000L);
+            }
+            postDelayed(this, BUFFERED_POSITION_POLL_MS);
+        }
+    };
 
     private final VideoFrameMetadataListener frameMetadataListener = new VideoFrameMetadataListener() {
         @Override
@@ -82,7 +104,11 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
 
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
-            if (!isPlaying) {
+            playing.set(isPlaying);
+            if (isPlaying) {
+                startBufferedPositionPolling();
+            } else {
+                stopBufferedPositionPolling();
                 redrawCurrentPosition(false);
             }
         }
@@ -113,18 +139,31 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         unbindPlayer();
         if (player == null || detached) return;
         attachedPlayer = player;
+        playing.set(player.isPlaying());
+        long bufferedMs = player.getBufferedPosition();
+        bufferedPositionUs.set(bufferedMs >= 0L ? bufferedMs * 1000L : 0L);
         player.setVideoFrameMetadataListener(frameMetadataListener);
         player.addListener(playerStateListener);
+        if (playing.get()) {
+            startBufferedPositionPolling();
+        }
         redrawCurrentPosition(true);
     }
 
     void unbindPlayer() {
+        stopBufferedPositionPolling();
+        playing.set(false);
+        bufferedPositionUs.set(0L);
         ExoPlayer player = attachedPlayer;
         attachedPlayer = null;
         if (player != null) {
             player.clearVideoFrameMetadataListener(frameMetadataListener);
             player.removeListener(playerStateListener);
         }
+    }
+
+    String getStatsSummary() {
+        return stats.formatSummary();
     }
 
     void setBrightness(float scale) {
@@ -238,11 +277,27 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
 
     private void startDisplayThread(Surface surface, int width, int height) {
         stopDisplayThread();
+        stats.reset();
         Runnable fatalCallback = () -> post(() -> {
             if (!detached && onFatalGlFailure != null) {
                 onFatalGlFailure.run();
             }
         });
+        AssGlDisplayThread[] threadHolder = new AssGlDisplayThread[1];
+        AssGlDisplayThread.FrameSource frameSource = new AssPrerenderThread(
+                assHandler,
+                renderConfig,
+                subtitleOffsetUs,
+                bufferedPositionUs::get,
+                playing::get,
+                textureIds -> {
+                    AssGlDisplayThread active = threadHolder[0];
+                    if (active != null) {
+                        active.enqueueTextureDelete(textureIds);
+                    }
+                },
+                stats
+        );
         AssGlDisplayThread thread = new AssGlDisplayThread(
                 surface,
                 width,
@@ -250,17 +305,25 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
                 brightness,
                 liftScale,
                 overlayHidden,
-                createFrameSource(),
+                frameSource,
                 subtitleOffsetUs,
                 fatalCallback
         );
+        threadHolder[0] = thread;
         displayThread = thread;
         thread.startAndInit();
         redrawCurrentPosition(true);
     }
 
-    private AssGlDisplayThread.FrameSource createFrameSource() {
-        return new AssGlDisplayThread.DirectFrameSource(assHandler);
+    private void startBufferedPositionPolling() {
+        if (pollingBufferedPosition || detached) return;
+        pollingBufferedPosition = true;
+        post(bufferedPositionPoller);
+    }
+
+    private void stopBufferedPositionPolling() {
+        pollingBufferedPosition = false;
+        removeCallbacks(bufferedPositionPoller);
     }
 
     private void stopDisplayThread() {

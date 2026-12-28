@@ -142,6 +142,17 @@ public final class LibassBridge {
     }
 
     /**
+     * Compact diagnostic snapshot of the frame-synced overlay pipeline
+     * (resolution, adaptive level, cache hit rate, queue size, late/missed
+     * counts), or {@code null} when the frame-synced overlay is inactive.
+     */
+    public String getOverlayStatsSummary() {
+        if (!frameSyncedOverlayEnabled) return null;
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        return frameOverlay != null ? frameOverlay.getStatsSummary() : null;
+    }
+
+    /**
      * Human-readable subtitle renderer label for the playback stats HUD.
      * Reflects the currently selected track and active overlay mode rather than
      * a static capability.
