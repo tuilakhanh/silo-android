@@ -27,11 +27,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
-import io.github.peerless2012.ass.AssFrame;
-import io.github.peerless2012.ass.AssRender;
-import io.github.peerless2012.ass.AssTexType;
-import io.github.peerless2012.ass.media.AssHandler;
-
 /**
  * Dedicated high-priority OpenGL ES 2.0 display thread for frame-accurate ASS
  * subtitle presentation onto a translucent {@link Surface}.
@@ -113,17 +108,14 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
     }
 
     /**
-     * Pluggable frame provider for {@link AssGlDisplayThread}. Stage 1 renders
-     * directly on the display thread; Stage 2 plugs in lookahead prerendering
-     * and adaptive quality control behind the same interface.
+     * Pluggable frame provider for {@link AssGlDisplayThread}.
      */
     interface FrameSource {
         void onGlReady(
                 EGLDisplay display,
                 EGLConfig config,
                 EGLContext displayContext,
-                boolean supportsUnpackSubimage,
-                Runnable deferredCleanupTrigger
+                boolean supportsUnpackSubimage
         );
 
         void onSurfaceSizeChanged(int surfaceWidth, int surfaceHeight);
@@ -139,7 +131,13 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                 boolean forceFresh
         );
 
-        void onGlTearingDown();
+        /**
+         * Stops the background worker and releases its shared EGL context.
+         * Returns {@code true} if the worker confirmed teardown completed;
+         * {@code false} if waiting timed out so the display thread avoids
+         * terminating a live shared {@link EGLDisplay}.
+         */
+        boolean onGlTearingDown();
     }
 
     private static final class FrameRequest {
@@ -411,8 +409,7 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                 eglDisplay,
                 eglConfig,
                 eglContext,
-                supportsUnpackSubimage,
-                this::drainDeferredDeletes
+                supportsUnpackSubimage
         );
         if (currentSurfaceWidth > 0 && currentSurfaceHeight > 0) {
             frameSource.onSurfaceSizeChanged(currentSurfaceWidth, currentSurfaceHeight);
@@ -789,7 +786,7 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
     }
 
     private void teardownGl() {
-        frameSource.onGlTearingDown();
+        boolean workerStoppedCleanly = frameSource.onGlTearingDown();
         if (glReady) {
             drainDeferredDeletes();
             lastPresentedFrame.releaseOnGlThread();
@@ -818,11 +815,19 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                     EGL14.eglDestroySurface(eglDisplay, eglSurface);
                     eglSurface = EGL14.EGL_NO_SURFACE;
                 }
-                if (eglContext != EGL14.EGL_NO_CONTEXT) {
-                    EGL14.eglDestroyContext(eglDisplay, eglContext);
+                if (workerStoppedCleanly) {
+                    if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglDestroyContext(eglDisplay, eglContext);
+                        eglContext = EGL14.EGL_NO_CONTEXT;
+                    }
+                    EGL14.eglTerminate(eglDisplay);
+                } else {
+                    // Worker timed out while still potentially using the shared context.
+                    // Avoid destroying the shared context/display underneath it to prevent
+                    // a native use-after-free crash.
+                    Log.w(TAG, "Skipping shared EGLContext/EGLDisplay teardown after worker timeout");
                     eglContext = EGL14.EGL_NO_CONTEXT;
                 }
-                EGL14.eglTerminate(eglDisplay);
                 eglInitialized = false;
             }
             eglDisplay = EGL14.EGL_NO_DISPLAY;
@@ -832,97 +837,5 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
 
     private static String eglErrorHex() {
         return "0x" + Integer.toHexString(EGL14.eglGetError());
-    }
-
-    /**
-     * Stage 1 direct display-thread {@link FrameSource}: rasterizes each
-     * requested frame synchronously via {@link AssRender#renderFrame}.
-     */
-    static final class DirectFrameSource implements FrameSource {
-        private final AssHandler assHandler;
-        private boolean supportsUnpackSubimage = false;
-        private int lastAppliedRenderW = 0;
-        private int lastAppliedRenderH = 0;
-        private boolean frameSizeNeedsForceToggle = false;
-
-        DirectFrameSource(AssHandler assHandler) {
-            this.assHandler = assHandler;
-        }
-
-        @Override
-        public void onGlReady(
-                EGLDisplay display,
-                EGLConfig config,
-                EGLContext displayContext,
-                boolean supportsUnpackSubimage,
-                Runnable deferredCleanupTrigger
-        ) {
-            this.supportsUnpackSubimage = supportsUnpackSubimage;
-            this.lastAppliedRenderW = 0;
-            this.lastAppliedRenderH = 0;
-            this.frameSizeNeedsForceToggle = true;
-        }
-
-        @Override
-        public void onSurfaceSizeChanged(int surfaceWidth, int surfaceHeight) {
-            lastAppliedRenderW = 0;
-            lastAppliedRenderH = 0;
-        }
-
-        @Override
-        public void onInvalidated() {
-            frameSizeNeedsForceToggle = true;
-        }
-
-        @Override
-        public FrameLookup acquireFrame(
-                long videoPtsUs,
-                long assTimeMs,
-                long releaseTimeNs,
-                int surfaceWidth,
-                int surfaceHeight,
-                boolean forceFresh
-        ) {
-            AssRender render = assHandler.getRender();
-            if (render == null || render.getReleased() || assHandler.getTrack() == null) {
-                return FrameLookup.EMPTY;
-            }
-            if (surfaceWidth <= 0 || surfaceHeight <= 0) {
-                return FrameLookup.EMPTY;
-            }
-            if (surfaceWidth != lastAppliedRenderW || surfaceHeight != lastAppliedRenderH) {
-                render.setFrameSize(surfaceWidth, surfaceHeight);
-                lastAppliedRenderW = surfaceWidth;
-                lastAppliedRenderH = surfaceHeight;
-                frameSizeNeedsForceToggle = false;
-            } else if (forceFresh || frameSizeNeedsForceToggle) {
-                // Force libass to mark changed != 0 after GL context recreation
-                // or track reload at the same timestamp and frame dimensions.
-                render.setFrameSize(Math.max(2, surfaceWidth - 2), surfaceHeight);
-                render.setFrameSize(surfaceWidth, surfaceHeight);
-                frameSizeNeedsForceToggle = false;
-            }
-
-            AssTexType texType = supportsUnpackSubimage
-                    ? AssTexType.TEXTURE
-                    : AssTexType.BITMAP_ALPHA;
-            AssFrame assFrame = render.renderFrame(assTimeMs, texType);
-            if (assFrame == null) {
-                return FrameLookup.EMPTY;
-            }
-            if (assFrame.getChanged() == 0) {
-                return FrameLookup.UNCHANGED;
-            }
-            return FrameLookup.of(
-                    SubtitleFrame.fromAssFrame(assFrame, surfaceWidth, surfaceHeight, supportsUnpackSubimage)
-            );
-        }
-
-        @Override
-        public void onGlTearingDown() {
-            lastAppliedRenderW = 0;
-            lastAppliedRenderH = 0;
-            frameSizeNeedsForceToggle = true;
-        }
     }
 }

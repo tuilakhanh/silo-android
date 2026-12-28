@@ -636,11 +636,14 @@ internal fun normalizeSubripDataIfNeeded(raw: ByteArray): ByteArray =
 
 internal const val MAX_SUBTITLE_BYTES = 32L * 1024 * 1024
 /**
- * Ceiling for sidecar ASS/SSA scripts, which may carry UUencoded inline
- * `[Fonts]` blocks (~33% expansion over raw TTF/OTF bytes). Decoded fonts
- * remain bounded by `AssFontSession.MAX_INLINE_FONT_BYTES` (64 MiB).
+ * Ceiling for sidecar ASS/SSA downloads on the wire (matches
+ * `OfflineTrackAssetFetcher.MAX_SUBTITLE_BYTES`). External ASS scripts with
+ * embedded CJK/stylized `[Fonts]` blocks routinely exceed 100 MiB; inline
+ * fonts are stream-extracted and stripped as chunks arrive so JVM heap only
+ * retains the compact script (capped at [MAX_SUBTITLE_BYTES]) plus one font
+ * at a time.
  */
-internal const val MAX_ASS_SUBTITLE_BYTES = 96L * 1024 * 1024
+internal const val MAX_ASS_SUBTITLE_BYTES = 256L * 1024 * 1024
 private const val DEFAULT_SUBRIP_READ_BUFFER_SIZE = 16 * 1024
 
 /**

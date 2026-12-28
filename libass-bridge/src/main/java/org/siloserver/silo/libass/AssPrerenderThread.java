@@ -26,6 +26,7 @@ import java.util.function.LongSupplier;
 import io.github.peerless2012.ass.AssFrame;
 import io.github.peerless2012.ass.AssRender;
 import io.github.peerless2012.ass.AssTexType;
+import io.github.peerless2012.ass.AssTrack;
 import io.github.peerless2012.ass.media.AssHandler;
 
 /**
@@ -116,6 +117,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private int lastAppliedRenderW = 0;
     private int lastAppliedRenderH = 0;
     private boolean forceNextRenderFresh = true;
+    private AssTrack lastTrackIdentity = null;
     private SubtitleFrame lastWorkerFrame = SubtitleFrame.EMPTY;
     private volatile CountDownLatch stopLatch = new CountDownLatch(0);
 
@@ -145,8 +147,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             EGLDisplay display,
             EGLConfig config,
             EGLContext displayCtx,
-            boolean unpackSubimage,
-            Runnable deferredCleanupTrigger
+            boolean unpackSubimage
     ) {
         this.eglDisplay = display;
         this.eglConfig = config;
@@ -158,6 +159,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         this.lastAppliedRenderW = 0;
         this.lastAppliedRenderH = 0;
         this.forceNextRenderFresh = true;
+        this.lastTrackIdentity = null;
         this.lastWorkerFrame = SubtitleFrame.EMPTY;
         this.stopLatch = new CountDownLatch(1);
 
@@ -195,16 +197,27 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         if (stopping || workerHandler == null) {
             return AssGlDisplayThread.FrameLookup.EMPTY;
         }
+        // Short-circuit immediately when no ASS track is active so non-ASS playback
+        // never records misses, degrades adaptive quality, or blocks on urgent renders.
+        AssRender activeRender = assHandler.getRender();
+        if (activeRender == null || activeRender.getReleased() || assHandler.getTrack() == null) {
+            if (!frameQueue.isEmpty()) {
+                frameQueue.clear();
+                publishQueueMetrics();
+            }
+            return AssGlDisplayThread.FrameLookup.EMPTY;
+        }
         surfaceWidth = width;
         surfaceHeight = height;
         anchorVideoPtsUs = videoPtsUs;
 
+        boolean reducedPower = reducedPowerMode.getAsBoolean();
         boolean livePlaybackFrame = !forceFresh && releaseTimeNs != C.TIME_UNSET && releaseTimeNs > 0L;
-        if (livePlaybackFrame) {
+        if (livePlaybackFrame && !reducedPower) {
             intervalEstimator.observe(videoPtsUs);
         }
 
-        if (!forceFresh) {
+        if (!forceFresh && !reducedPower) {
             SubtitleFrame queued = frameQueue.takeMatching(
                     videoPtsUs,
                     intervalEstimator.matchToleranceUs()
@@ -251,7 +264,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             return AssGlDisplayThread.FrameLookup.EMPTY;
         }
         h.removeMessages(MSG_URGENT);
-        h.sendEmptyMessageAtFrontOfQueue(MSG_URGENT);
+        h.sendMessageAtFrontOfQueue(h.obtainMessage(MSG_URGENT));
 
         try {
             if (!urgent.latch.await(URGENT_WAIT_MS, TimeUnit.MILLISECONDS)) {
@@ -284,22 +297,25 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     }
 
     @Override
-    public void onGlTearingDown() {
+    public boolean onGlTearingDown() {
         stopping = true;
         UrgentRequest stray = pendingUrgent.getAndSet(null);
         if (stray != null) {
             stray.latch.countDown();
         }
+        boolean stoppedCleanly = true;
         Handler h = workerHandler;
         if (h != null) {
             h.removeCallbacksAndMessages(null);
             h.sendEmptyMessage(MSG_STOP);
             try {
-                if (!stopLatch.await(STOP_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                stoppedCleanly = stopLatch.await(STOP_WAIT_MS, TimeUnit.MILLISECONDS);
+                if (!stoppedCleanly) {
                     Log.w(TAG, "Timed out waiting for ASS prerender thread teardown");
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
+                stoppedCleanly = false;
             }
         }
         if (workerThread != null) {
@@ -308,6 +324,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         }
         workerHandler = null;
         frameQueue.clear();
+        return stoppedCleanly;
     }
 
     private void invalidateQueue() {
@@ -512,9 +529,16 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             boolean forceFresh
     ) {
         AssRender render = assHandler.getRender();
-        if (render == null || render.getReleased() || assHandler.getTrack() == null) {
+        AssTrack track = assHandler.getTrack();
+        if (render == null || render.getReleased() || track == null) {
+            lastTrackIdentity = null;
             replaceLastWorkerFrame(SubtitleFrame.EMPTY);
             return SubtitleFrame.EMPTY;
+        }
+        if (track != lastTrackIdentity) {
+            lastTrackIdentity = track;
+            replaceLastWorkerFrame(SubtitleFrame.EMPTY);
+            forceNextRenderFresh = true;
         }
         if (assTimeMs < 0L || targetSurfaceWidth <= 0 || targetSurfaceHeight <= 0) {
             replaceLastWorkerFrame(SubtitleFrame.EMPTY);
@@ -530,19 +554,18 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             return SubtitleFrame.EMPTY;
         }
 
-        boolean sizeChanged = renderW != lastAppliedRenderW || renderH != lastAppliedRenderH;
-        if (sizeChanged) {
+        // Always assert our desired render size: libass's ass_set_frame_size is a
+        // no-op when dimensions already match, and immediately restores our
+        // adaptive size if AssHandler.onSurfaceSizeChanged mutated it on the main thread.
+        if (forceFresh || forceNextRenderFresh) {
+            render.setFrameSize(Math.max(2, renderW - 2), renderH);
             render.setFrameSize(renderW, renderH);
-            lastAppliedRenderW = renderW;
-            lastAppliedRenderH = renderH;
             forceNextRenderFresh = false;
-        } else if (forceFresh || forceNextRenderFresh || lastWorkerFrame.isEmpty()) {
-            if (forceFresh || forceNextRenderFresh) {
-                render.setFrameSize(Math.max(2, renderW - 2), renderH);
-                render.setFrameSize(renderW, renderH);
-                forceNextRenderFresh = false;
-            }
+        } else {
+            render.setFrameSize(renderW, renderH);
         }
+        lastAppliedRenderW = renderW;
+        lastAppliedRenderH = renderH;
         stats.renderWidth = renderW;
         stats.renderHeight = renderH;
         stats.level = levelController.level();
@@ -589,6 +612,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     }
 
     private void resetWorkerRenderState() {
+        lastTrackIdentity = null;
         replaceLastWorkerFrame(SubtitleFrame.EMPTY);
         lastAppliedRenderW = 0;
         lastAppliedRenderH = 0;

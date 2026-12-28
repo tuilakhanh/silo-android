@@ -48,6 +48,8 @@ final class AssFontSession {
     private final NativeSink sink;
     private final int maxSingleFontBytes;
     private final long maxTotalFontBytes;
+    private final long maxInlineFontBytes;
+    private final long maxOverallFontBytes;
     private final AtomicBoolean retired = new AtomicBoolean(false);
     private final Object lock = new Object();
     private final Set<FontFingerprint> loadedFonts = new HashSet<>();
@@ -58,13 +60,35 @@ final class AssFontSession {
     private boolean hasFonts = false;
 
     AssFontSession(NativeSink sink) {
-        this(sink, MAX_SINGLE_FONT_BYTES, MAX_TOTAL_FONT_BYTES);
+        this(sink, MAX_SINGLE_FONT_BYTES, MAX_TOTAL_FONT_BYTES, MAX_INLINE_FONT_BYTES, Long.MAX_VALUE);
+    }
+
+    AssFontSession(NativeSink sink, AssOverlayRenderConfig renderConfig) {
+        this(
+                sink,
+                renderConfig.maxSingleFontBytes(),
+                Math.min(MAX_TOTAL_FONT_BYTES, renderConfig.maxOverallFontBytes()),
+                renderConfig.maxInlineFontBytes(),
+                renderConfig.maxOverallFontBytes()
+        );
     }
 
     AssFontSession(NativeSink sink, int maxSingleFontBytes, long maxTotalFontBytes) {
+        this(sink, maxSingleFontBytes, maxTotalFontBytes, MAX_INLINE_FONT_BYTES, Long.MAX_VALUE);
+    }
+
+    AssFontSession(
+            NativeSink sink,
+            int maxSingleFontBytes,
+            long maxTotalFontBytes,
+            long maxInlineFontBytes,
+            long maxOverallFontBytes
+    ) {
         this.sink = Objects.requireNonNull(sink, "sink");
         this.maxSingleFontBytes = maxSingleFontBytes;
         this.maxTotalFontBytes = maxTotalFontBytes;
+        this.maxInlineFontBytes = maxInlineFontBytes;
+        this.maxOverallFontBytes = maxOverallFontBytes;
     }
 
     boolean isRetired() {
@@ -84,8 +108,18 @@ final class AssFontSession {
     long remainingFontBudgetBytes() {
         synchronized (lock) {
             if (retired.get()) return 0L;
-            return Math.max(0L, maxTotalFontBytes - loadedFontBytes);
+            long categoryRemaining = Math.max(0L, maxTotalFontBytes - loadedFontBytes);
+            long overallRemaining = Math.max(0L, maxOverallFontBytes - totalLoadedBytes());
+            return Math.min(categoryRemaining, overallRemaining);
         }
+    }
+
+    private long totalLoadedBytes() {
+        return loadedFontBytes + loadedBundleBytes + loadedInlineBytes;
+    }
+
+    private boolean fitsOverallBudget(int fontLength) {
+        return fontLength <= maxOverallFontBytes - totalLoadedBytes();
     }
 
     /**
@@ -103,6 +137,7 @@ final class AssFontSession {
         synchronized (lock) {
             if (expectedGeneration != mediaGeneration
                     || loadedFontBytes + data.length > maxTotalFontBytes
+                    || !fitsOverallBudget(data.length)
                     || !addIfNew(fingerprint, name, data)) {
                 return false;
             }
@@ -121,6 +156,7 @@ final class AssFontSession {
         synchronized (lock) {
             if (expectedGeneration != mediaGeneration
                     || loadedBundleBytes + data.length > MAX_BUNDLE_FONT_BYTES
+                    || !fitsOverallBudget(data.length)
                     || !addIfNew(fingerprint, name, data)) {
                 return false;
             }
@@ -131,14 +167,16 @@ final class AssFontSession {
 
     /**
      * {@link #addFontIfCurrent} for a font extracted from an ASS script's
-     * inline {@code [Fonts]} section, with its own cumulative budget.
+     * inline {@code [Fonts]} section, with its own cumulative budget bounded by
+     * the device tier's overall font ceiling.
      */
     boolean addInlineFontIfCurrent(long expectedGeneration, String name, byte[] data) {
         if (!isLoadable(name, data)) return false;
         FontFingerprint fingerprint = FontFingerprint.of(name, data);
         synchronized (lock) {
             if (expectedGeneration != mediaGeneration
-                    || loadedInlineBytes + data.length > MAX_INLINE_FONT_BYTES
+                    || loadedInlineBytes + data.length > maxInlineFontBytes
+                    || !fitsOverallBudget(data.length)
                     || !addIfNew(fingerprint, name, data)) {
                 return false;
             }

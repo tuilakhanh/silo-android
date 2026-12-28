@@ -107,4 +107,27 @@ public final class AssFontSessionTest {
         session.onPlaylistReplaced();
         assertEquals(2, sink.clearNativeFontCalls);
     }
+
+    @Test
+    public void overallTierBudgetCapsCombinedContainerBundleAndInlineFonts() {
+        RecordingSink sink = new RecordingSink();
+        AssFontSession session = new AssFontSession(
+                sink,
+                /* maxSingleFontBytes= */ 16,
+                /* maxTotalFontBytes= */ 16,
+                /* maxInlineFontBytes= */ 16,
+                /* maxOverallFontBytes= */ 12
+        );
+        long gen = session.currentMediaGeneration();
+
+        assertTrue(session.addFontIfCurrent(gen, "a.ttf", new byte[6]));
+        assertEquals(6L, session.remainingFontBudgetBytes());
+        assertTrue(session.addInlineFontIfCurrent(gen, "b.ttf", new byte[4]));
+        assertEquals(2L, session.remainingFontBudgetBytes());
+        // 3 bytes exceeds remaining overall budget (2 bytes) across all categories.
+        assertFalse(session.addBundleFontIfCurrent(gen, "c.ttf", new byte[3]));
+        assertFalse(session.addInlineFontIfCurrent(gen, "d.ttf", new byte[3]));
+        assertTrue(session.addBundleFontIfCurrent(gen, "e.ttf", new byte[2]));
+        assertEquals(0L, session.remainingFontBudgetBytes());
+    }
 }

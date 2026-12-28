@@ -330,9 +330,6 @@ fun PlayerScreen(
     val sessionState by viewModel.sessionState.collectAsState()
     val pictureInPictureEnabled by playerSettingsStore.pictureInPictureEnabledFlow.collectAsState(initial = true)
     val isInPictureInPictureMode by pictureInPictureCoordinator.isInPictureInPictureMode.collectAsState()
-    LaunchedEffect(isInPictureInPictureMode) {
-        subtitleManager.setInPictureInPicture(isInPictureInPictureMode)
-    }
     // Picture in picture and the background show no pills, so a buffering
     // pill waits there with its timer frozen, as behind a higher-priority pill.
     DisposableEffect(lifecycleOwner, isInPictureInPictureMode) {
@@ -375,6 +372,12 @@ fun PlayerScreen(
     val audioCapabilityManager: AudioCapabilityManager = koinInject()
     val capabilityDetector: PlaybackCapabilityDetector = koinInject()
     val subtitleManager: SubtitleManager = koinInject()
+    LaunchedEffect(subtitleManager, isInPictureInPictureMode) {
+        subtitleManager.setInPictureInPicture(isInPictureInPictureMode)
+    }
+    DisposableEffect(subtitleManager) {
+        onDispose { subtitleManager.setInPictureInPicture(false) }
+    }
     // Bind the playback display before anything plans: the ViewModel's
     // initializer starts loading as soon as it exists, so the binding has to
     // happen during composition, not in a later effect.

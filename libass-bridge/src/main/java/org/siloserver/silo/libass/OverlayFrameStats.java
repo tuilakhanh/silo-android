@@ -32,8 +32,11 @@ final class OverlayFrameStats {
         urgent.set(0L);
         mispredicted.set(0L);
         level = 0;
+        renderWidth = 0;
+        renderHeight = 0;
         queueDepth = 0;
         queueBytes = 0L;
+        sharedGlContext = false;
     }
 
     String formatSummary() {

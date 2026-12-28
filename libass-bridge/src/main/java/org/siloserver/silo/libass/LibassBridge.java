@@ -34,6 +34,7 @@ import androidx.media3.extractor.text.DefaultSubtitleParserFactory;
 import androidx.media3.extractor.text.SubtitleParser;
 import androidx.media3.ui.SubtitleView;
 
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.List;
@@ -101,6 +102,7 @@ public final class LibassBridge {
     private WeakReference<View> dimmedChild = new WeakReference<>(null);
     private Paint dimmedChildPaint;
     private boolean overlayHidden;
+    private boolean hudHidden;
     private boolean pictureInPictureActive;
 
     private final Player.Listener frameSizeSyncListener = new Player.Listener() {
@@ -174,6 +176,36 @@ public final class LibassBridge {
         FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
         if (frameOverlay != null) {
             frameOverlay.notifySubtitleOffsetChanged();
+            return;
+        }
+        AssSubtitleView legacyOverlay = legacyOverlayRef.get();
+        if (legacyOverlay != null) {
+            legacyOverlay.post(this::redrawLegacyOverlayIfPaused);
+        }
+    }
+
+    private void redrawLegacyOverlayIfPaused() {
+        ExoPlayer player = initializedPlayer;
+        ManagedHandler current = currentHandler();
+        if (player == null || current == null || current.isRetired() || player.isPlaying()) {
+            return;
+        }
+        if (!isRenderingSelectedTrack()) return;
+        long posMs = player.getCurrentPosition();
+        if (posMs < 0L) return;
+        long adjustedUs = posMs * 1000L - subtitleOffsetSupplier.getAsLong();
+        // AssHandler drops 2 out of every 3 videoTime updates (videoFramePeriod = 3);
+        // nudge with slightly varying timestamps so at least one reaches the callback.
+        try {
+            for (int i = 0; i < 3; i++) {
+                current.handler.setVideoTime(adjustedUs + i);
+            }
+        } catch (RuntimeException error) {
+            if (!current.isRetired()
+                    && !"UninitializedPropertyAccessException"
+                            .equals(error.getClass().getSimpleName())) {
+                throw error;
+            }
         }
     }
 
@@ -222,6 +254,47 @@ public final class LibassBridge {
     public interface FontReceiver {
         /** Returns false once the video is gone, when no more of its fonts are needed. */
         boolean addFont(String name, byte[] data);
+    }
+
+    /**
+     * Streaming extractor that pulls inline {@code [Fonts]} out of a sidecar
+     * ASS byte stream as chunks arrive from the network, returning only the
+     * compact script text for replay caching and Media3 parsing.
+     */
+    public interface InlineFontStreamStripper {
+        void feed(byte[] chunk, int offset, int length) throws IOException;
+
+        byte[] finish() throws IOException;
+    }
+
+    /**
+     * Creates a streaming inline-{@code [Fonts]} stripper bound to the current
+     * player/media generation, or {@code null} when libass is unavailable.
+     * Lets 100+ MiB external ASS files with embedded fonts load without
+     * buffering the full encoded file in JVM heap.
+     */
+    public InlineFontStreamStripper newInlineFontStripper(long maxStrippedScriptBytes) {
+        ManagedHandler current = currentHandler();
+        if (!renderingSupported || current == null || current.isRetired()) return null;
+        AssFontSession session = current.fontSession;
+        long generation = session.currentMediaGeneration();
+        AssInlineFontExtractor.StreamingExtractor extractor =
+                new AssInlineFontExtractor.StreamingExtractor(
+                        (name, data) -> session.addInlineFontIfCurrent(generation, name, data),
+                        session.maxSingleFontBytes(),
+                        maxStrippedScriptBytes
+                );
+        return new InlineFontStreamStripper() {
+            @Override
+            public void feed(byte[] chunk, int offset, int length) throws IOException {
+                extractor.feed(chunk, offset, length);
+            }
+
+            @Override
+            public byte[] finish() throws IOException {
+                return extractor.finish();
+            }
+        };
     }
 
     /**
@@ -319,7 +392,7 @@ public final class LibassBridge {
                             parser,
                             current.fontSession,
                             generation,
-                            this::notifySidecarScriptLoaded
+                            LibassBridge.this::notifySidecarScriptLoaded
                     );
                 } catch (IllegalStateException retiredRace) {
                     if (current.isRetired()) {
@@ -458,6 +531,7 @@ public final class LibassBridge {
                     current.fontSession.onPlaylistReplaced();
                 }
                 selectedAssFormat = null;
+                syncFrameOverlayTrackActive();
                 notifySubtitleRendererChanged();
             }
 
@@ -474,6 +548,7 @@ public final class LibassBridge {
                     current.handler.onTracksChanged(Tracks.EMPTY);
                 }
                 selectedAssFormat = selected;
+                syncFrameOverlayTrackActive();
                 notifySubtitleRendererChanged();
             }
         };
@@ -581,12 +656,39 @@ public final class LibassBridge {
      */
     public void setOverlayHidden(boolean hidden) {
         overlayHidden = hidden;
+        applyEffectiveOverlayHidden();
+    }
+
+    /**
+     * Hides the ASS overlay while a full-screen player HUD/menu is open
+     * without destroying the underlying {@code SurfaceView}, tracked
+     * independently of {@link #setOverlayHidden(boolean)}.
+     */
+    public void setHudHidden(boolean hidden) {
+        if (hudHidden == hidden) return;
+        hudHidden = hidden;
+        applyEffectiveOverlayHidden();
+    }
+
+    private boolean isEffectivelyHidden() {
+        return overlayHidden || hudHidden;
+    }
+
+    private void applyEffectiveOverlayHidden() {
+        boolean hidden = isEffectivelyHidden();
         FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
         if (frameOverlay != null) {
             frameOverlay.setOverlayHidden(hidden);
         }
         AssSubtitleView overlay = legacyOverlayRef.get();
         if (overlay != null) overlay.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
+    }
+
+    private void syncFrameOverlayTrackActive() {
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        if (frameOverlay != null) {
+            frameOverlay.setAssTrackActive(isRenderingSelectedTrack());
+        }
     }
 
     /**
@@ -624,8 +726,16 @@ public final class LibassBridge {
 
         FrameSyncedAssOverlayView previous = frameOverlayRef.get();
         FrameSyncedAssOverlayView overlay = findFrameOverlay(host);
+        if (overlay != null && overlay.isReleased()) {
+            host.removeView(overlay);
+            overlay = null;
+        }
         if (previous != null && previous != overlay) {
             previous.releaseOverlay();
+            ViewGroup oldParent = previous.getParent() instanceof ViewGroup
+                    ? (ViewGroup) previous.getParent()
+                    : null;
+            if (oldParent != null) oldParent.removeView(previous);
         }
         if (overlay == null) {
             overlay = new FrameSyncedAssOverlayView(
@@ -649,8 +759,9 @@ public final class LibassBridge {
         }
         frameOverlayRef = new WeakReference<>(overlay);
         overlay.setBrightness(brightness);
-        overlay.setOverlayHidden(overlayHidden);
+        overlay.setOverlayHidden(isEffectivelyHidden());
         overlay.setReducedPowerMode(pictureInPictureActive);
+        overlay.setAssTrackActive(isRenderingSelectedTrack());
         if (initializedPlayer != null) {
             overlay.bindPlayer(initializedPlayer);
         }
@@ -694,7 +805,7 @@ public final class LibassBridge {
             });
         }
         legacyOverlayRef = new WeakReference<>(overlay);
-        overlay.setVisibility(overlayHidden ? View.INVISIBLE : View.VISIBLE);
+        overlay.setVisibility(isEffectivelyHidden() ? View.INVISIBLE : View.VISIBLE);
         applyBrightness(overlay);
         fitOverlayAboveHostPadding(host, overlay);
         syncOverlayFrameSizeLater();
@@ -714,6 +825,7 @@ public final class LibassBridge {
     private void notifySidecarScriptLoaded() {
         FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
         if (frameOverlay != null) {
+            frameOverlay.setAssTrackActive(isRenderingSelectedTrack());
             frameOverlay.notifyScriptLoaded();
         }
     }
@@ -1064,7 +1176,7 @@ public final class LibassBridge {
                 public void release() {
                     handler.release();
                 }
-            });
+            }, renderConfig);
         }
 
         boolean isRetired() {

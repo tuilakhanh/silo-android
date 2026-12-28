@@ -7,11 +7,12 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
-import androidx.annotation.Nullable;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
+import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
 import androidx.media3.common.Tracks;
+import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
@@ -32,8 +33,10 @@ import io.github.peerless2012.ass.media.AssHandler;
 @UnstableApi
 final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHolder.Callback {
 
-    private static final long TEARDOWN_TIMEOUT_MS = 1_500L;
+    private static final long TEARDOWN_TIMEOUT_MS = 500L;
     private static final long BUFFERED_POSITION_POLL_MS = 250L;
+    private static final long PIP_FRAME_THROTTLE_NS = 100_000_000L; // ~10fps in small PiP window
+    private static final long STREAM_CLOCK_OFFSET_THRESHOLD_US = 50_000L;
 
     private final AssHandler assHandler;
     private final AssOverlayRenderConfig renderConfig;
@@ -42,31 +45,33 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private final OverlayFrameStats stats = new OverlayFrameStats();
     private final AtomicLong lastVideoPtsUs = new AtomicLong(C.TIME_UNSET);
     private final AtomicLong bufferedPositionUs = new AtomicLong(0L);
+    private final AtomicLong streamToWindowOffsetUs = new AtomicLong(0L);
     private final AtomicBoolean playing = new AtomicBoolean(false);
     private final AtomicBoolean reducedPowerMode = new AtomicBoolean(false);
+    private final AtomicBoolean assTrackActive = new AtomicBoolean(false);
 
     private ExoPlayer attachedPlayer;
+    private boolean listenersRegistered = false;
     private AssGlDisplayThread displayThread;
     private int fixedSurfaceWidth = 0;
     private int fixedSurfaceHeight = 0;
     private float brightness = 1f;
     private float liftScale = 1f;
-    private boolean overlayHidden = false;
+    private volatile boolean overlayHidden = false;
     private boolean detached = false;
     private boolean pollingBufferedPosition = false;
+    private volatile long lastPipDispatchNs = 0L;
+    private volatile boolean seekPendingFrame = false;
 
     private final Runnable bufferedPositionPoller = new Runnable() {
         @Override
         public void run() {
             ExoPlayer player = attachedPlayer;
-            if (detached || player == null || !playing.get()) {
+            if (detached || !listenersRegistered || player == null || !playing.get()) {
                 pollingBufferedPosition = false;
                 return;
             }
-            long bufferedMs = player.getBufferedPosition();
-            if (bufferedMs >= 0L) {
-                bufferedPositionUs.set(bufferedMs * 1000L);
-            }
+            updateStreamClockAndBuffer(player);
             postDelayed(this, BUFFERED_POSITION_POLL_MS);
         }
     };
@@ -77,9 +82,20 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
                 long presentationTimeUs,
                 long releaseTimeNs,
                 Format format,
-                @Nullable MediaFormat mediaFormat
+                MediaFormat mediaFormat
         ) {
             lastVideoPtsUs.set(presentationTimeUs);
+            seekPendingFrame = false;
+            if (!assTrackActive.get() || overlayHidden) {
+                return;
+            }
+            if (reducedPowerMode.get()) {
+                long nowNs = System.nanoTime();
+                if (nowNs - lastPipDispatchNs < PIP_FRAME_THROTTLE_NS) {
+                    return;
+                }
+                lastPipDispatchNs = nowNs;
+            }
             AssGlDisplayThread thread = displayThread;
             if (thread != null) {
                 thread.requestFrame(presentationTimeUs, releaseTimeNs, false);
@@ -89,7 +105,25 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
 
     private final Player.Listener playerStateListener = new Player.Listener() {
         @Override
+        public void onMediaItemTransition(MediaItem mediaItem, int reason) {
+            lastVideoPtsUs.set(C.TIME_UNSET);
+            streamToWindowOffsetUs.set(0L);
+            seekPendingFrame = true;
+            invalidateAndRedrawCurrentPosition();
+        }
+
+        @Override
         public void onTracksChanged(Tracks tracks) {
+            invalidateAndRedrawCurrentPosition();
+        }
+
+        @Override
+        public void onSurfaceSizeChanged(int width, int height) {
+            invalidateAndRedrawCurrentPosition();
+        }
+
+        @Override
+        public void onVideoSizeChanged(VideoSize videoSize) {
             invalidateAndRedrawCurrentPosition();
         }
 
@@ -99,7 +133,9 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
                 Player.PositionInfo newPosition,
                 int reason
         ) {
-            lastVideoPtsUs.set(Math.max(0L, newPosition.positionMs) * 1000L);
+            seekPendingFrame = true;
+            long windowPosUs = Math.max(0L, newPosition.positionMs) * 1000L;
+            lastVideoPtsUs.set(windowPosUs + streamToWindowOffsetUs.get());
             invalidateAndRedrawCurrentPosition();
         }
 
@@ -135,28 +171,57 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         setWillNotDraw(true);
     }
 
-    void bindPlayer(@Nullable ExoPlayer player) {
-        if (attachedPlayer == player) return;
+    boolean isReleased() {
+        return detached;
+    }
+
+    void setAssTrackActive(boolean active) {
+        boolean prev = assTrackActive.getAndSet(active);
+        if (prev != active) {
+            post(this::invalidateAndRedrawCurrentPosition);
+        }
+    }
+
+    void bindPlayer(ExoPlayer player) {
+        if (attachedPlayer == player) {
+            if (player != null && !detached && !listenersRegistered && isAttachedToWindow()) {
+                registerPlayerListeners(player);
+            }
+            return;
+        }
         unbindPlayer();
         if (player == null || detached) return;
         attachedPlayer = player;
-        playing.set(player.isPlaying());
-        long bufferedMs = player.getBufferedPosition();
-        bufferedPositionUs.set(bufferedMs >= 0L ? bufferedMs * 1000L : 0L);
-        player.setVideoFrameMetadataListener(frameMetadataListener);
-        player.addListener(playerStateListener);
-        if (playing.get()) {
-            startBufferedPositionPolling();
+        if (isAttachedToWindow()) {
+            registerPlayerListeners(player);
         }
         redrawCurrentPosition(true);
     }
 
     void unbindPlayer() {
+        unregisterPlayerListeners();
+        attachedPlayer = null;
+    }
+
+    private void registerPlayerListeners(ExoPlayer player) {
+        if (listenersRegistered || detached) return;
+        listenersRegistered = true;
+        playing.set(player.isPlaying());
+        updateStreamClockAndBuffer(player);
+        player.setVideoFrameMetadataListener(frameMetadataListener);
+        player.addListener(playerStateListener);
+        if (playing.get()) {
+            startBufferedPositionPolling();
+        }
+    }
+
+    private void unregisterPlayerListeners() {
         stopBufferedPositionPolling();
         playing.set(false);
         bufferedPositionUs.set(0L);
+        if (!listenersRegistered) return;
+        listenersRegistered = false;
         ExoPlayer player = attachedPlayer;
-        attachedPlayer = null;
         if (player != null) {
             player.clearVideoFrameMetadataListener(frameMetadataListener);
             player.removeListener(playerStateListener);
@@ -190,12 +255,21 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         }
     }
 
+    /**
+     * Hides or reveals the ASS overlay by clearing its GL surface to
+     * transparent rather than toggling {@link #setVisibility(int)}, avoiding
+     * SurfaceFlinger surface destruction and GL thread restarts when TV menus
+     * or AI covering tracks open and close.
+     */
     void setOverlayHidden(boolean hidden) {
+        boolean wasHidden = overlayHidden;
         overlayHidden = hidden;
-        setVisibility(hidden ? INVISIBLE : VISIBLE);
         AssGlDisplayThread thread = displayThread;
         if (thread != null) {
             thread.setHidden(hidden);
+        }
+        if (wasHidden && !hidden) {
+            invalidateAndRedrawCurrentPosition();
         }
     }
 
@@ -281,8 +355,17 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     }
 
     @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (!detached && attachedPlayer != null && !listenersRegistered) {
+            registerPlayerListeners(attachedPlayer);
+        }
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        unregisterPlayerListeners();
         stopDisplayThread();
     }
 
@@ -370,14 +453,35 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         }
     }
 
+    private void updateStreamClockAndBuffer(ExoPlayer player) {
+        long windowPosMs = player.getCurrentPosition();
+        long videoPts = lastVideoPtsUs.get();
+        if (windowPosMs >= 0L && videoPts != C.TIME_UNSET && player.isPlaying() && !seekPendingFrame) {
+            long deltaUs = videoPts - windowPosMs * 1000L;
+            streamToWindowOffsetUs.set(
+                    Math.abs(deltaUs) > STREAM_CLOCK_OFFSET_THRESHOLD_US ? deltaUs : 0L
+            );
+        }
+        long bufferedMs = player.getBufferedPosition();
+        if (bufferedMs >= 0L) {
+            bufferedPositionUs.set(bufferedMs * 1000L + streamToWindowOffsetUs.get());
+        }
+    }
+
     private long resolveCurrentPtsUs() {
         ExoPlayer player = attachedPlayer;
+        long lastVideo = lastVideoPtsUs.get();
         if (player != null) {
+            // While paused without a pending seek, prefer the exact video frame PTS
+            // last rendered by MediaCodecVideoRenderer over millisecond window position.
+            if (!player.isPlaying() && !seekPendingFrame && lastVideo != C.TIME_UNSET) {
+                return lastVideo;
+            }
             long posMs = player.getCurrentPosition();
             if (posMs >= 0L) {
-                return posMs * 1000L;
+                return posMs * 1000L + streamToWindowOffsetUs.get();
             }
         }
-        return lastVideoPtsUs.get();
+        return lastVideo;
     }
 }

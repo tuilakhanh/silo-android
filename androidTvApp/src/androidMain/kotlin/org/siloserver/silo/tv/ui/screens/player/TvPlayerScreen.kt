@@ -2683,8 +2683,13 @@ fun TvPlayerScreen(
     val hideCues = state.hudOpen
     LaunchedEffect(playerViewRef, cueReachPx, hideCues) {
         val subtitleView = playerViewRef?.subtitleView ?: return@LaunchedEffect
-        subtitleView.visibility = if (hideCues) android.view.View.INVISIBLE else android.view.View.VISIBLE
+        subtitleManager.setCuesHiddenForHud(subtitleView, hideCues)
         liftSubtitlesClearOfControls(subtitleManager, subtitleView, cueReachPx)
+    }
+    DisposableEffect(subtitleManager, playerViewRef) {
+        onDispose {
+            playerViewRef?.subtitleView?.let { subtitleManager.setCuesHiddenForHud(it, hidden = false) }
+        }
     }
     // The subtitle manager resizes and moves the canvas on its own (video
     // size, aspect, letterbox), and attaches a new ASS overlay for a new

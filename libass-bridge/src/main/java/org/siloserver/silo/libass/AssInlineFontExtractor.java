@@ -1,6 +1,7 @@
 package org.siloserver.silo.libass;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -64,10 +65,10 @@ final class AssInlineFontExtractor {
         if (data == null || length < SECTION_FONTS_LOWER.length) return false;
         int end = Math.min(data.length, offset + length);
         int pos = Math.max(0, offset);
-        pos = skipUtf8Bom(data, pos, end);
         while (pos < end) {
             int lineEnd = findLineEnd(data, pos, end);
-            int trimmedStart = skipLeadingSpaces(data, pos, lineEnd);
+            int scanStart = skipUtf8Boms(data, pos, lineEnd);
+            int trimmedStart = skipLeadingSpaces(data, scanStart, lineEnd);
             if (isFontsSectionHeader(data, trimmedStart, lineEnd)) {
                 return true;
             }
@@ -115,14 +116,13 @@ final class AssInlineFontExtractor {
         int acceptedCount = 0;
 
         int pos = offset;
-        boolean firstLine = true;
         while (pos < end) {
             int lineStart = pos;
             int lineEnd = findLineEnd(data, pos, end);
             int nextPos = advancePastLineBreak(data, lineEnd, end);
 
-            int scanStart = firstLine ? skipUtf8Bom(data, lineStart, lineEnd) : lineStart;
-            firstLine = false;
+            // Mirror libass process_text(): strip UTF-8 BOM at the start of any line.
+            int scanStart = skipUtf8Boms(data, lineStart, lineEnd);
             int trimmedStart = skipLeadingSpaces(data, scanStart, lineEnd);
             int trimmedEnd = skipTrailingSpaces(data, trimmedStart, lineEnd);
 
@@ -286,14 +286,15 @@ final class AssInlineFontExtractor {
         return out;
     }
 
-    private static int skipUtf8Bom(byte[] data, int pos, int end) {
-        if (pos + 3 <= end
-                && (data[pos] & 0xFF) == 0xEF
-                && (data[pos + 1] & 0xFF) == 0xBB
-                && (data[pos + 2] & 0xFF) == 0xBF) {
-            return pos + 3;
+    private static int skipUtf8Boms(byte[] data, int pos, int end) {
+        int i = pos;
+        while (i + 3 <= end
+                && (data[i] & 0xFF) == 0xEF
+                && (data[i + 1] & 0xFF) == 0xBB
+                && (data[i + 2] & 0xFF) == 0xBF) {
+            i += 3;
         }
-        return pos;
+        return i;
     }
 
     private static int findLineEnd(byte[] data, int pos, int end) {
@@ -328,29 +329,22 @@ final class AssInlineFontExtractor {
         return i;
     }
 
+    /** Matches libass's {@code ass_strncasecmp(str, "[Fonts]", 7)} prefix check. */
     private static boolean isFontsSectionHeader(byte[] data, int start, int end) {
-        if (!startsWithIgnoreCase(data, start, end, SECTION_FONTS_LOWER)) {
-            return false;
-        }
-        int after = skipLeadingSpaces(data, start + SECTION_FONTS_LOWER.length, end);
-        return after == end;
+        return startsWithIgnoreCase(data, start, end, SECTION_FONTS_LOWER);
     }
 
+    /**
+     * Matches known ASS/SSA/Aegisub section headers by prefix (matching
+     * libass's {@code process_line} state transitions) so random UUencoded
+     * lines cannot accidentally terminate a font block.
+     */
     private static boolean isOtherSectionHeader(byte[] data, int start, int end) {
-        if (end - start < 3 || data[start] != '[' || data[end - 1] != ']') {
+        if (end - start < 8 || data[start] != '[') {
             return false;
         }
         for (byte[] known : KNOWN_OTHER_SECTIONS_LOWER) {
-            if (end - start == known.length && startsWithIgnoreCase(data, start, end, known)) {
-                return true;
-            }
-        }
-        // Any custom section header like [V4++ Styles] or [Custom Section] contains
-        // at least one lowercase letter or space, neither of which can appear in
-        // a valid ASS UUencoded font data line (ASCII 33..96).
-        for (int i = start + 1; i < end - 1; i++) {
-            int b = data[i] & 0xFF;
-            if (b == ' ' || (b >= 'a' && b <= 'z')) {
+            if (startsWithIgnoreCase(data, start, end, known)) {
                 return true;
             }
         }
@@ -379,5 +373,243 @@ final class AssInlineFontExtractor {
             }
         }
         return true;
+    }
+
+    /**
+     * Single-pass streaming {@code [Fonts]} extractor and stripper.
+     *
+     * <p>External ASS files with embedded CJK/stylized fonts routinely exceed
+     * 100 MiB on the wire while the actual script text is under 2 MiB. Feeding
+     * network chunks through this stripper decodes each font directly into its
+     * raw bytes one font at a time (never buffering the full encoded file in
+     * JVM heap) and emits only the stripped script bytes for Media3 and
+     * replay caching.
+     */
+    static final class StreamingExtractor {
+        private final FontConsumer consumer;
+        private final int maxSingleFontBytes;
+        private final long maxStrippedScriptBytes;
+
+        private final ByteArrayOutputStream strippedOut = new ByteArrayOutputStream(16 * 1024);
+        private final ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+        private ByteArrayOutputStream decodedFontBuf = new ByteArrayOutputStream();
+        private final byte[] carry = new byte[4];
+        private int carryCount = 0;
+
+        private boolean pendingCr = false;
+        private boolean inFontsSection = false;
+        private String currentFontName = null;
+        private boolean currentFontOversized = false;
+        private int decodedFontCount = 0;
+        private int acceptedFontCount = 0;
+        private boolean foundFontsSection = false;
+
+        StreamingExtractor(
+                FontConsumer consumer,
+                int maxSingleFontBytes,
+                long maxStrippedScriptBytes
+        ) {
+            this.consumer = consumer;
+            this.maxSingleFontBytes = Math.max(0, maxSingleFontBytes);
+            this.maxStrippedScriptBytes = Math.max(0L, maxStrippedScriptBytes);
+        }
+
+        void feed(byte[] chunk, int offset, int length) throws IOException {
+            if (chunk == null || length <= 0) return;
+            int end = Math.min(chunk.length, offset + length);
+            for (int i = Math.max(0, offset); i < end; i++) {
+                byte b = chunk[i];
+                if (pendingCr) {
+                    if (b == '\n') {
+                        processLine(true, true);
+                        pendingCr = false;
+                        continue;
+                    } else {
+                        processLine(true, false);
+                        pendingCr = false;
+                    }
+                }
+                if (b == '\r') {
+                    pendingCr = true;
+                } else if (b == '\n') {
+                    processLine(false, true);
+                } else {
+                    lineBuf.write(b);
+                }
+            }
+        }
+
+        byte[] finish() throws IOException {
+            if (pendingCr) {
+                processLine(true, false);
+                pendingCr = false;
+            } else if (lineBuf.size() > 0) {
+                processLine(false, false);
+            }
+            if (inFontsSection && currentFontName != null) {
+                flushFont();
+            }
+            return strippedOut.toByteArray();
+        }
+
+        boolean foundFontsSection() {
+            return foundFontsSection;
+        }
+
+        int decodedFontCount() {
+            return decodedFontCount;
+        }
+
+        int acceptedFontCount() {
+            return acceptedFontCount;
+        }
+
+        private void processLine(boolean hadCr, boolean hadLf) throws IOException {
+            byte[] line = lineBuf.toByteArray();
+            lineBuf.reset();
+            int lineLen = line.length;
+            int scanStart = skipUtf8Boms(line, 0, lineLen);
+            int trimmedStart = skipLeadingSpaces(line, scanStart, lineLen);
+            int trimmedEnd = skipTrailingSpaces(line, trimmedStart, lineLen);
+
+            if (isFontsSectionHeader(line, trimmedStart, trimmedEnd)) {
+                if (inFontsSection && currentFontName != null) {
+                    flushFont();
+                }
+                foundFontsSection = true;
+                inFontsSection = true;
+                currentFontName = null;
+                currentFontOversized = false;
+                resetFontAccumulators();
+                return;
+            }
+
+            if (inFontsSection) {
+                if (isOtherSectionHeader(line, trimmedStart, trimmedEnd)) {
+                    if (currentFontName != null) {
+                        flushFont();
+                    }
+                    inFontsSection = false;
+                    currentFontName = null;
+                    currentFontOversized = false;
+                    resetFontAccumulators();
+                    appendStrippedLine(line, hadCr, hadLf);
+                    return;
+                }
+                if (trimmedStart >= trimmedEnd) {
+                    return;
+                }
+                if (startsWithExact(line, trimmedStart, trimmedEnd, FONTNAME_PREFIX)) {
+                    if (currentFontName != null) {
+                        flushFont();
+                    }
+                    int nameStart = skipLeadingSpaces(
+                            line,
+                            trimmedStart + FONTNAME_PREFIX.length,
+                            trimmedEnd
+                    );
+                    currentFontName = nameStart < trimmedEnd
+                            ? new String(line, nameStart, trimmedEnd - nameStart, StandardCharsets.UTF_8)
+                            : null;
+                    currentFontOversized = false;
+                    resetFontAccumulators();
+                } else if (currentFontName != null && !currentFontOversized) {
+                    feedEncodedSlice(line, trimmedStart, trimmedEnd);
+                }
+                return;
+            }
+
+            appendStrippedLine(line, hadCr, hadLf);
+        }
+
+        private void appendStrippedLine(byte[] line, boolean hadCr, boolean hadLf) throws IOException {
+            int extra = (hadCr ? 1 : 0) + (hadLf ? 1 : 0);
+            long nextSize = (long) strippedOut.size() + line.length + extra;
+            if (maxStrippedScriptBytes > 0L && nextSize > maxStrippedScriptBytes) {
+                throw new IOException(
+                        "Stripped ASS subtitle script exceeds " + maxStrippedScriptBytes + " byte limit"
+                );
+            }
+            if (line.length > 0) {
+                strippedOut.write(line, 0, line.length);
+            }
+            if (hadCr) strippedOut.write('\r');
+            if (hadLf) strippedOut.write('\n');
+        }
+
+        private void feedEncodedSlice(byte[] line, int start, int end) {
+            for (int i = start; i < end; i++) {
+                carry[carryCount++] = line[i];
+                if (carryCount == 4) {
+                    if (decodedFontBuf.size() + 3 > maxSingleFontBytes) {
+                        currentFontOversized = true;
+                        resetFontAccumulators();
+                        return;
+                    }
+                    int v0 = ((carry[0] & 0xFF) - 33) & 0x3F;
+                    int v1 = ((carry[1] & 0xFF) - 33) & 0x3F;
+                    int v2 = ((carry[2] & 0xFF) - 33) & 0x3F;
+                    int v3 = ((carry[3] & 0xFF) - 33) & 0x3F;
+                    int value = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+                    decodedFontBuf.write((value >>> 16) & 0xFF);
+                    decodedFontBuf.write((value >>> 8) & 0xFF);
+                    decodedFontBuf.write(value & 0xFF);
+                    carryCount = 0;
+                }
+            }
+        }
+
+        private void flushFont() {
+            if (currentFontOversized || currentFontName == null || currentFontName.isEmpty()) {
+                resetFontAccumulators();
+                return;
+            }
+            if (carryCount == 1) {
+                // Invalid remainder (size % 4 == 1), matching libass decode_font.
+                resetFontAccumulators();
+                return;
+            }
+            if (carryCount == 2) {
+                if (decodedFontBuf.size() + 1 > maxSingleFontBytes) {
+                    resetFontAccumulators();
+                    return;
+                }
+                int v0 = ((carry[0] & 0xFF) - 33) & 0x3F;
+                int v1 = ((carry[1] & 0xFF) - 33) & 0x3F;
+                int value = (v0 << 18) | (v1 << 12);
+                decodedFontBuf.write((value >>> 16) & 0xFF);
+            } else if (carryCount == 3) {
+                if (decodedFontBuf.size() + 2 > maxSingleFontBytes) {
+                    resetFontAccumulators();
+                    return;
+                }
+                int v0 = ((carry[0] & 0xFF) - 33) & 0x3F;
+                int v1 = ((carry[1] & 0xFF) - 33) & 0x3F;
+                int v2 = ((carry[2] & 0xFF) - 33) & 0x3F;
+                int value = (v0 << 18) | (v1 << 12) | (v2 << 6);
+                decodedFontBuf.write((value >>> 16) & 0xFF);
+                decodedFontBuf.write((value >>> 8) & 0xFF);
+            }
+            byte[] decoded = decodedFontBuf.toByteArray();
+            // Release large backing buffer immediately so heap stays bounded between fonts.
+            decodedFontBuf = new ByteArrayOutputStream();
+            carryCount = 0;
+            if (decoded.length == 0 || decoded.length > maxSingleFontBytes) {
+                return;
+            }
+            decodedFontCount++;
+            if (consumer != null && consumer.accept(currentFontName, decoded)) {
+                acceptedFontCount++;
+            }
+        }
+
+        private void resetFontAccumulators() {
+            if (decodedFontBuf.size() > 64 * 1024) {
+                decodedFontBuf = new ByteArrayOutputStream();
+            } else {
+                decodedFontBuf.reset();
+            }
+            carryCount = 0;
+        }
     }
 }

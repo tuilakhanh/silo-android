@@ -177,4 +177,91 @@ public final class AssInlineFontExtractorTest {
         assertArrayEquals(smallFont, payloads.get(0));
         assertFalse(new String(result.strippedScript, StandardCharsets.UTF_8).contains("[Fonts]"));
     }
+
+    @Test
+    public void handlesUtf8BomOnLaterLineAndTrailingTextOnFontsHeader() {
+        byte[] font = new byte[] {42, 43, 44, 45};
+        String script = "[Script Info]\nTitle: BOM Later\n"
+                + "\uFEFF[Fonts] ; embedded\n"
+                + "fontname: bom.ttf\n"
+                + uuencodeAss(font, 80) + "\n"
+                + "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Ok\n";
+        byte[] bytes = script.getBytes(StandardCharsets.UTF_8);
+
+        assertTrue(AssInlineFontExtractor.containsFontsSection(bytes, 0, bytes.length));
+        List<String> names = new ArrayList<>();
+        List<byte[]> payloads = new ArrayList<>();
+        AssInlineFontExtractor.Result result = AssInlineFontExtractor.extract(
+                bytes,
+                0,
+                bytes.length,
+                (name, data) -> {
+                    names.add(name);
+                    payloads.add(data);
+                    return true;
+                },
+                AssFontSession.MAX_SINGLE_FONT_BYTES
+        );
+        assertTrue(result.foundFontsSection);
+        assertEquals(1, names.size());
+        assertEquals("bom.ttf", names.get(0));
+        assertArrayEquals(font, payloads.get(0));
+        String stripped = new String(result.strippedScript, StandardCharsets.UTF_8);
+        assertTrue(stripped.contains("[Events]"));
+        assertFalse(stripped.contains("[Fonts]"));
+    }
+
+    @Test
+    public void streamingExtractorMatchesBatchAcrossArbitraryChunkSplitsAndEnforcesScriptCap() throws Exception {
+        byte[] font1 = new byte[125]; // rem=2
+        byte[] font2 = new byte[121]; // rem=1
+        font1[0] = 0x68; // encodes starting with ';'
+        font2[0] = (byte) 0xE8; // encodes starting with '['
+        for (int i = 1; i < font1.length; i++) font1[i] = (byte) (i * 11 + 5);
+        for (int i = 1; i < font2.length; i++) font2[i] = (byte) (i * 17 + 9);
+
+        String script = "\uFEFF[Script Info]\r\nTitle: Big External ASS\r\n"
+                + "[Fonts]\r\n"
+                + "fontname: CJKMain_0.otf\r\n"
+                + uuencodeAss(font1, 80) + "\r\n"
+                + "fontname: Signs_B0.ttf\r\n"
+                + uuencodeAss(font2, 80) + "\r\n"
+                + "[Events]\r\n"
+                + "Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Line 1\r\n";
+        byte[] raw = script.getBytes(StandardCharsets.UTF_8);
+
+        List<String> names = new ArrayList<>();
+        List<byte[]> payloads = new ArrayList<>();
+        AssInlineFontExtractor.StreamingExtractor streamer =
+                new AssInlineFontExtractor.StreamingExtractor(
+                        (name, data) -> {
+                            names.add(name);
+                            payloads.add(data);
+                            return true;
+                        },
+                        AssFontSession.MAX_SINGLE_FONT_BYTES,
+                        1024L * 1024L
+                );
+
+        // Feed in adversarial 7-byte chunks splitting across CRLF, BOM, fontname:, and 4-char groups.
+        for (int pos = 0; pos < raw.length; pos += 7) {
+            int len = Math.min(7, raw.length - pos);
+            streamer.feed(raw, pos, len);
+        }
+        byte[] strippedBytes = streamer.finish();
+
+        assertTrue(streamer.foundFontsSection());
+        assertEquals(2, streamer.decodedFontCount());
+        assertEquals(2, streamer.acceptedFontCount());
+        assertEquals("CJKMain_0.otf", names.get(0));
+        assertEquals("Signs_B0.ttf", names.get(1));
+        assertArrayEquals(font1, payloads.get(0));
+        assertArrayEquals(font2, payloads.get(1));
+
+        String stripped = new String(strippedBytes, StandardCharsets.UTF_8);
+        assertTrue(stripped.contains("[Script Info]"));
+        assertTrue(stripped.contains("Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Line 1"));
+        assertFalse(stripped.contains("[Fonts]"));
+        assertFalse(stripped.contains("fontname:"));
+    }
 }

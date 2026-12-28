@@ -10,6 +10,7 @@ import androidx.media3.datasource.TransferListener
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import org.siloserver.silo.common.io.checkedLimitedByteCount
+import org.siloserver.silo.libass.LibassBridge
 
 /**
  * Buffers one parsed-text subtitle response and replays later opens locally.
@@ -31,6 +32,7 @@ import org.siloserver.silo.common.io.checkedLimitedByteCount
 internal class ReplayableSubtitleDataSourceFactory(
     private val upstreamFactory: DataSource.Factory,
     private val maxBytes: Long = MAX_SUBTITLE_BYTES,
+    private val inlineFontStripperFactory: (() -> LibassBridge.InlineFontStreamStripper?)? = null,
 ) : DataSource.Factory {
     private val cache = ReplayableSubtitleCache()
 
@@ -38,6 +40,7 @@ internal class ReplayableSubtitleDataSourceFactory(
         upstream = upstreamFactory.createDataSource(),
         cache = cache,
         maxBytes = maxBytes,
+        inlineFontStripperFactory = inlineFontStripperFactory,
     )
 }
 
@@ -57,6 +60,7 @@ private class ReplayableSubtitleDataSource(
     private val upstream: DataSource,
     private val cache: ReplayableSubtitleCache,
     private val maxBytes: Long,
+    private val inlineFontStripperFactory: (() -> LibassBridge.InlineFontStreamStripper?)?,
 ) : DataSource {
     private var replay: ReplayableSubtitleEntry? = null
     private var replayPosition = 0
@@ -160,7 +164,8 @@ private class ReplayableSubtitleDataSource(
     }
 
     private fun readAllFromUpstream(): ByteArray {
-        val out = ByteArrayOutputStream()
+        val stripper = inlineFontStripperFactory?.invoke()
+        val out = if (stripper == null) ByteArrayOutputStream() else null
         val buffer = ByteArray(DEFAULT_SUBTITLE_READ_BUFFER_SIZE)
         var total = 0L
         while (true) {
@@ -173,10 +178,14 @@ private class ReplayableSubtitleDataSource(
                     maxBytes = maxBytes,
                     limitName = "subtitle",
                 )
-                out.write(buffer, 0, read)
+                if (stripper != null) {
+                    stripper.feed(buffer, 0, read)
+                } else {
+                    out!!.write(buffer, 0, read)
+                }
             }
         }
-        return out.toByteArray()
+        return stripper?.finish() ?: out!!.toByteArray()
     }
 }
 

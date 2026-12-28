@@ -149,6 +149,31 @@ class SubtitleManager(
         libassBridge?.setPictureInPictureActive(active)
     }
 
+    /**
+     * Hides or restores subtitles while a full-screen player HUD/menu is open.
+     *
+     * When the frame-synced libass `SurfaceView` overlay is active, clears its
+     * GL surface via [LibassBridge.setHudHidden] and toggles only the non-libass
+     * cue children of [subtitleView], avoiding SurfaceFlinger surface destruction
+     * and GL thread restarts every time a TV menu opens or closes.
+     */
+    fun setCuesHiddenForHud(subtitleView: SubtitleView, hidden: Boolean) {
+        val bridge = libassBridge
+        if (bridge == null || !bridge.isFrameSyncedOverlayActive) {
+            subtitleView.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+            return
+        }
+        subtitleView.visibility = View.VISIBLE
+        bridge.setHudHidden(hidden)
+        val childVisibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        for (index in 0 until subtitleView.childCount) {
+            val child = subtitleView.getChildAt(index)
+            if (child !is android.view.SurfaceView) {
+                child.visibility = childVisibility
+            }
+        }
+    }
+
     /** Drawn from the player's clock beside whatever the first subtitle is; see [placeSecondaryCue]. */
     var secondaryTrack: ClockedCueTrack? = null
         set(value) {

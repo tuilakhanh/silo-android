@@ -581,6 +581,7 @@ class SiloPlayerFactory(
             hlsFactory = hlsMediaSourceFactory,
             dataSourceFactory = sidecarDataSourceFactory,
             subtitleFonts = subtitleFonts,
+            libassBridge = libassBridge,
             subtitleParserFactory = sidecarSubtitleParserFactory,
             subtitleOffsetProvider = subtitleOffsetHolder::getOffsetUs,
             loadErrorHandlingPolicy = mediaLoadErrorHandlingPolicy,
@@ -993,6 +994,7 @@ class SiloPlayerFactory(
         private val hlsFactory: MediaSource.Factory,
         private val dataSourceFactory: DataSource.Factory,
         private val subtitleFonts: SubtitleFontBundleLoader,
+        private val libassBridge: LibassBridge,
         private val subtitleParserFactory: SubtitleParser.Factory,
         private val subtitleOffsetProvider: () -> Long,
         private var loadErrorHandlingPolicy: LoadErrorHandlingPolicy,
@@ -1128,12 +1130,17 @@ class SiloPlayerFactory(
                 }
             }
             val fileDataSourceFactory = if (configuration.mimeType in replayableTextSubtitleMimeTypes) {
-                val maxBytes = if (configuration.mimeType == MimeTypes.TEXT_SSA) {
-                    MAX_ASS_SUBTITLE_BYTES
+                if (configuration.mimeType == MimeTypes.TEXT_SSA) {
+                    ReplayableSubtitleDataSourceFactory(
+                        upstreamFactory = dataSourceFactory,
+                        maxBytes = minOf(MAX_ASS_SUBTITLE_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),
+                        inlineFontStripperFactory = {
+                            libassBridge.newInlineFontStripper(MAX_SUBTITLE_BYTES)
+                        },
+                    )
                 } else {
-                    MAX_SUBTITLE_BYTES
+                    ReplayableSubtitleDataSourceFactory(dataSourceFactory, maxBytes = MAX_SUBTITLE_BYTES)
                 }
-                ReplayableSubtitleDataSourceFactory(dataSourceFactory, maxBytes = maxBytes)
             } else {
                 dataSourceFactory
             }
