@@ -268,6 +268,9 @@ class SiloPlayerFactory(
         libassBridge.setSubtitleRendererListener { label ->
             _subtitleRendererLabel.value = label
         }
+        subtitleOffsetHolder.addListener {
+            libassBridge.notifySubtitleOffsetChanged()
+        }
     }
 
     /** Reads a second subtitle track the way the player reads a sidecar it mounts. */

@@ -77,7 +77,17 @@ public final class LibassBridge {
      */
     private final HandlerSlot<ManagedHandler> handlerSlot;
     private final SubtitleParser.Factory parserFactory;
-    private WeakReference<AssSubtitleView> overlayRef = new WeakReference<>(null);
+    /**
+     * When true, ASS overlays use {@link FrameSyncedAssOverlayView} (translucent
+     * media-overlay {@code SurfaceView} driven by {@code VideoFrameMetadataListener}
+     * and {@code eglPresentationTimeANDROID}). Flipped to false if EGL setup
+     * fails fatally, seamlessly resuming the legacy {@link AssSubtitleView} path.
+     */
+    private volatile boolean frameSyncedOverlayEnabled;
+    private volatile LongSupplier subtitleOffsetSupplier = () -> 0L;
+    private WeakReference<SubtitleView> hostRef = new WeakReference<>(null);
+    private WeakReference<AssSubtitleView> legacyOverlayRef = new WeakReference<>(null);
+    private WeakReference<FrameSyncedAssOverlayView> frameOverlayRef = new WeakReference<>(null);
     private ExoPlayer initializedPlayer;
     private Player.Listener activeMediaLifecycleListener;
     private AssHandler activeAssListener;
@@ -107,6 +117,7 @@ public final class LibassBridge {
         this.renderConfig = Objects.requireNonNull(renderConfig, "renderConfig");
         renderingSupported = probeNativeRuntime();
         embeddedFontsSupported = renderingSupported && probeMatroskaIntegration();
+        frameSyncedOverlayEnabled = renderingSupported && preferOpenGl;
         if (renderingSupported) {
             AssRenderType renderType = preferOpenGl
                     ? AssRenderType.OVERLAY_OPEN_GL
@@ -126,12 +137,32 @@ public final class LibassBridge {
         return renderConfig;
     }
 
+    public boolean isFrameSyncedOverlayActive() {
+        return frameSyncedOverlayEnabled;
+    }
+
     /**
      * Human-readable subtitle renderer label for the playback stats HUD.
-     * Reflects the currently selected track rather than a static capability.
+     * Reflects the currently selected track and active overlay mode rather than
+     * a static capability.
      */
     public String getActiveSubtitleRendererLabel() {
-        return isRenderingSelectedTrack() ? "libass" : "Media3Text";
+        if (!isRenderingSelectedTrack()) {
+            return "Media3Text";
+        }
+        return frameSyncedOverlayEnabled ? "libass (frame-synced)" : "libass (legacy)";
+    }
+
+    /**
+     * Notifies the active overlay that the user subtitle sync or server
+     * timeline offset changed so paused frames redraw immediately. Safe on any
+     * thread.
+     */
+    public void notifySubtitleOffsetChanged() {
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        if (frameOverlay != null) {
+            frameOverlay.notifySubtitleOffsetChanged();
+        }
     }
 
     /**
@@ -275,7 +306,8 @@ public final class LibassBridge {
                     return new InlineFontExtractingSubtitleParser(
                             parser,
                             current.fontSession,
-                            generation
+                            generation,
+                            this::notifySidecarScriptLoaded
                     );
                 } catch (IllegalStateException retiredRace) {
                     if (current.isRetired()) {
@@ -348,6 +380,8 @@ public final class LibassBridge {
             LongSupplier subtitleOffsetUs
     ) {
         if (!renderingSupported) return delegate;
+        LongSupplier safeOffset = subtitleOffsetUs != null ? subtitleOffsetUs : () -> 0L;
+        this.subtitleOffsetSupplier = safeOffset;
         return new RenderersFactory() {
             @Override
             public Renderer[] createRenderers(
@@ -367,7 +401,8 @@ public final class LibassBridge {
                 Renderer[] result = Arrays.copyOf(base, base.length + 1);
                 result[base.length] = new SiloLibassRenderer(
                         handlerSlot.acquireForRenderer(),
-                        subtitleOffsetUs
+                        safeOffset,
+                        () -> frameSyncedOverlayEnabled
                 );
                 return result;
             }
@@ -437,6 +472,11 @@ public final class LibassBridge {
         // Registered after AssHandler so its track update creates the render
         // before we correct the frame size to Silo's visible-video subtitle box.
         player.addListener(frameSizeSyncListener);
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        if (frameOverlay != null && frameSyncedOverlayEnabled) {
+            frameOverlay.bindPlayer(player);
+        }
+        notifySubtitleRendererChanged();
     }
 
     private static Format findSelectedAssFormat(Tracks tracks) {
@@ -487,7 +527,11 @@ public final class LibassBridge {
         } else {
             brightnessPaint = null;
         }
-        AssSubtitleView overlay = overlayRef.get();
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        if (frameOverlay != null) {
+            frameOverlay.setBrightness(clamped);
+        }
+        AssSubtitleView overlay = legacyOverlayRef.get();
         if (overlay != null) applyBrightness(overlay);
     }
 
@@ -525,7 +569,11 @@ public final class LibassBridge {
      */
     public void setOverlayHidden(boolean hidden) {
         overlayHidden = hidden;
-        AssSubtitleView overlay = overlayRef.get();
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        if (frameOverlay != null) {
+            frameOverlay.setOverlayHidden(hidden);
+        }
+        AssSubtitleView overlay = legacyOverlayRef.get();
         if (overlay != null) overlay.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
     }
 
@@ -533,7 +581,60 @@ public final class LibassBridge {
     public void attachTo(SubtitleView host) {
         ManagedHandler current = currentHandler();
         if (!renderingSupported || current == null || current.isRetired()) return;
-        AssSubtitleView overlay = findOverlay(host);
+        hostRef = new WeakReference<>(host);
+        if (frameSyncedOverlayEnabled) {
+            attachFrameSyncedOverlay(host, current);
+            return;
+        }
+        attachLegacyOverlay(host, current);
+    }
+
+    private void attachFrameSyncedOverlay(SubtitleView host, ManagedHandler current) {
+        AssSubtitleView staleLegacy = findLegacyOverlay(host);
+        if (staleLegacy != null) {
+            host.removeView(staleLegacy);
+        }
+        legacyOverlayRef = new WeakReference<>(null);
+
+        FrameSyncedAssOverlayView overlay = findFrameOverlay(host);
+        if (overlay == null) {
+            overlay = new FrameSyncedAssOverlayView(
+                    host.getContext(),
+                    current.handler,
+                    renderConfig,
+                    () -> subtitleOffsetSupplier.getAsLong(),
+                    this::handleFatalFrameOverlayGlFailure
+            );
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+            );
+            // Index zero keeps Media3 text cues above libass if a malformed
+            // stream exposes both representations at once.
+            host.addView(overlay, 0, params);
+            FrameSyncedAssOverlayView added = overlay;
+            overlay.addOnLayoutChangeListener((view, left, top, right, bottom,
+                    oldLeft, oldTop, oldRight, oldBottom) ->
+                    fitOverlayAboveHostPadding(host, added));
+        }
+        frameOverlayRef = new WeakReference<>(overlay);
+        overlay.setBrightness(brightness);
+        overlay.setOverlayHidden(overlayHidden);
+        if (initializedPlayer != null) {
+            overlay.bindPlayer(initializedPlayer);
+        }
+        fitOverlayAboveHostPadding(host, overlay);
+    }
+
+    private void attachLegacyOverlay(SubtitleView host, ManagedHandler current) {
+        FrameSyncedAssOverlayView staleFrame = findFrameOverlay(host);
+        if (staleFrame != null) {
+            staleFrame.releaseOverlay();
+            host.removeView(staleFrame);
+        }
+        frameOverlayRef = new WeakReference<>(null);
+
+        AssSubtitleView overlay = findLegacyOverlay(host);
         if (overlay == null) {
             overlay = new AssSubtitleView(host.getContext(), current.handler);
             FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
@@ -561,11 +662,29 @@ public final class LibassBridge {
                 fitOverlayAboveHostPadding(host, added);
             });
         }
-        overlayRef = new WeakReference<>(overlay);
+        legacyOverlayRef = new WeakReference<>(overlay);
         overlay.setVisibility(overlayHidden ? View.INVISIBLE : View.VISIBLE);
         applyBrightness(overlay);
         fitOverlayAboveHostPadding(host, overlay);
         syncOverlayFrameSizeLater();
+    }
+
+    private void handleFatalFrameOverlayGlFailure() {
+        if (!frameSyncedOverlayEnabled) return;
+        frameSyncedOverlayEnabled = false;
+        notifySubtitleRendererChanged();
+        SubtitleView host = hostRef.get();
+        ManagedHandler current = currentHandler();
+        if (host != null && current != null && !current.isRetired()) {
+            attachLegacyOverlay(host, current);
+        }
+    }
+
+    private void notifySidecarScriptLoaded() {
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        if (frameOverlay != null) {
+            frameOverlay.notifyScriptLoaded();
+        }
     }
 
     /**
@@ -590,11 +709,16 @@ public final class LibassBridge {
      */
     public void fitOverlayAboveHostPadding(SubtitleView host) {
         if (!renderingSupported) return;
-        AssSubtitleView overlay = findOverlay(host);
+        FrameSyncedAssOverlayView frameOverlay = findFrameOverlay(host);
+        if (frameOverlay != null) {
+            fitOverlayAboveHostPadding(host, frameOverlay);
+            return;
+        }
+        AssSubtitleView overlay = findLegacyOverlay(host);
         if (overlay != null) fitOverlayAboveHostPadding(host, overlay);
     }
 
-    private static void fitOverlayAboveHostPadding(SubtitleView host, AssSubtitleView overlay) {
+    private static void fitOverlayAboveHostPadding(SubtitleView host, View overlay) {
         int padding = Math.max(0, host.getPaddingBottom());
         if (overlay.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
             ViewGroup.MarginLayoutParams params =
@@ -614,18 +738,40 @@ public final class LibassBridge {
             int available = host.getHeight() - padding - overlay.getTop();
             scale = Math.max(0f, Math.min(1f, available / (float) height));
         }
+        if (overlay instanceof FrameSyncedAssOverlayView) {
+            // SurfaceView ignores or glitches under View.setScaleX/Y on some TV
+            // compositors; apply the exact top-center scale in our GL shader.
+            ((FrameSyncedAssOverlayView) overlay).setLiftScale(scale);
+            return;
+        }
         overlay.setPivotX(overlay.getWidth() / 2f);
         overlay.setPivotY(0f);
         if (overlay.getScaleX() != scale) overlay.setScaleX(scale);
         if (overlay.getScaleY() != scale) overlay.setScaleY(scale);
     }
 
-    private static AssSubtitleView findOverlay(SubtitleView host) {
+    private static AssSubtitleView findLegacyOverlay(SubtitleView host) {
         for (int index = 0; index < host.getChildCount(); index++) {
             View child = host.getChildAt(index);
             if (child instanceof AssSubtitleView) return (AssSubtitleView) child;
         }
         return null;
+    }
+
+    private static FrameSyncedAssOverlayView findFrameOverlay(SubtitleView host) {
+        for (int index = 0; index < host.getChildCount(); index++) {
+            View child = host.getChildAt(index);
+            if (child instanceof FrameSyncedAssOverlayView) {
+                return (FrameSyncedAssOverlayView) child;
+            }
+        }
+        return null;
+    }
+
+    private View activeOverlayView() {
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        if (frameOverlay != null) return frameOverlay;
+        return legacyOverlayRef.get();
     }
 
     /**
@@ -652,7 +798,7 @@ public final class LibassBridge {
      *         lay it out again
      */
     public boolean placeOverlay(int left, int top, int width, int height) {
-        AssSubtitleView overlay = overlayRef.get();
+        View overlay = activeOverlayView();
         if (overlay == null) return false;
         if (!(overlay.getLayoutParams() instanceof FrameLayout.LayoutParams)) return false;
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) overlay.getLayoutParams();
@@ -686,13 +832,23 @@ public final class LibassBridge {
 
     /** Removes the view that still points at the retiring handler. */
     private void retireOverlay() {
-        AssSubtitleView overlay = overlayRef.get();
-        overlayRef = new WeakReference<>(null);
-        if (overlay == null) return;
-        ViewGroup parent = overlay.getParent() instanceof ViewGroup
-                ? (ViewGroup) overlay.getParent()
-                : null;
-        if (parent != null) parent.removeView(overlay);
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        frameOverlayRef = new WeakReference<>(null);
+        if (frameOverlay != null) {
+            frameOverlay.releaseOverlay();
+            ViewGroup parent = frameOverlay.getParent() instanceof ViewGroup
+                    ? (ViewGroup) frameOverlay.getParent()
+                    : null;
+            if (parent != null) parent.removeView(frameOverlay);
+        }
+        AssSubtitleView overlay = legacyOverlayRef.get();
+        legacyOverlayRef = new WeakReference<>(null);
+        if (overlay != null) {
+            ViewGroup parent = overlay.getParent() instanceof ViewGroup
+                    ? (ViewGroup) overlay.getParent()
+                    : null;
+            if (parent != null) parent.removeView(overlay);
+        }
     }
 
     private Extractor[] replaceMatroska(
@@ -721,12 +877,14 @@ public final class LibassBridge {
     }
 
     private void syncOverlayFrameSizeLater() {
-        AssSubtitleView overlay = overlayRef.get();
+        if (frameSyncedOverlayEnabled) return;
+        AssSubtitleView overlay = legacyOverlayRef.get();
         if (overlay != null) overlay.post(this::syncOverlayFrameSize);
     }
 
     private void syncOverlayFrameSize() {
-        AssSubtitleView overlay = overlayRef.get();
+        if (frameSyncedOverlayEnabled) return;
+        AssSubtitleView overlay = legacyOverlayRef.get();
         ManagedHandler current = currentHandler();
         AssRender render = (current == null || current.isRetired())
                 ? null
@@ -897,15 +1055,18 @@ public final class LibassBridge {
         private final SubtitleParser delegate;
         private final AssFontSession fontSession;
         private final long mediaGeneration;
+        private final Runnable onScriptParsed;
 
         private InlineFontExtractingSubtitleParser(
                 SubtitleParser delegate,
                 AssFontSession fontSession,
-                long mediaGeneration
+                long mediaGeneration,
+                Runnable onScriptParsed
         ) {
             this.delegate = delegate;
             this.fontSession = fontSession;
             this.mediaGeneration = mediaGeneration;
+            this.onScriptParsed = onScriptParsed;
         }
 
         @Override
@@ -943,6 +1104,9 @@ public final class LibassBridge {
             } else {
                 delegate.parse(data, offset, length, outputOptions, output);
             }
+            if (onScriptParsed != null) {
+                onScriptParsed.run();
+            }
         }
 
         @Override
@@ -954,10 +1118,16 @@ public final class LibassBridge {
     private static final class SiloLibassRenderer extends NoSampleRenderer {
         private final ManagedHandler managed;
         private final LongSupplier subtitleOffsetUs;
+        private final java.util.function.BooleanSupplier suppressedByFrameOverlay;
 
-        private SiloLibassRenderer(ManagedHandler managed, LongSupplier subtitleOffsetUs) {
+        private SiloLibassRenderer(
+                ManagedHandler managed,
+                LongSupplier subtitleOffsetUs,
+                java.util.function.BooleanSupplier suppressedByFrameOverlay
+        ) {
             this.managed = managed;
             this.subtitleOffsetUs = subtitleOffsetUs;
+            this.suppressedByFrameOverlay = suppressedByFrameOverlay;
         }
 
         @Override
@@ -968,6 +1138,7 @@ public final class LibassBridge {
         @Override
         public void render(long positionUs, long elapsedRealtimeUs) {
             if (managed == null || managed.isRetired()) return;
+            if (suppressedByFrameOverlay.getAsBoolean()) return;
             // Positive Silo offset means "show later", so render libass at an
             // earlier media time. Ordinary Media3 cues receive the same offset
             // by shifting their start timestamps in OffsetSubtitleParserFactory.
