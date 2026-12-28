@@ -27,6 +27,14 @@ final class AssFontSession {
      */
     static final long MAX_BUNDLE_FONT_BYTES = 32L * 1024L * 1024L; // 32 MiB
 
+    /**
+     * Dedicated budget for fonts embedded inline in an ASS script's
+     * {@code [Fonts]} section, kept separate from container attachments so an
+     * external ASS file with its own embedded fonts still loads alongside an
+     * MKV that carries many container attachments.
+     */
+    static final long MAX_INLINE_FONT_BYTES = 64L * 1024L * 1024L; // 64 MiB
+
     interface NativeSink {
         void addFont(String name, byte[] data);
 
@@ -45,6 +53,7 @@ final class AssFontSession {
     private final Set<FontFingerprint> loadedFonts = new HashSet<>();
     private long loadedFontBytes = 0L;
     private long loadedBundleBytes = 0L;
+    private long loadedInlineBytes = 0L;
     private long mediaGeneration = 0L;
     private boolean hasFonts = false;
 
@@ -120,6 +129,36 @@ final class AssFontSession {
         }
     }
 
+    /**
+     * {@link #addFontIfCurrent} for a font extracted from an ASS script's
+     * inline {@code [Fonts]} section, with its own cumulative budget.
+     */
+    boolean addInlineFontIfCurrent(long expectedGeneration, String name, byte[] data) {
+        if (!isLoadable(name, data)) return false;
+        FontFingerprint fingerprint = FontFingerprint.of(name, data);
+        synchronized (lock) {
+            if (expectedGeneration != mediaGeneration
+                    || loadedInlineBytes + data.length > MAX_INLINE_FONT_BYTES
+                    || !addIfNew(fingerprint, name, data)) {
+                return false;
+            }
+            loadedInlineBytes += data.length;
+            return true;
+        }
+    }
+
+    /**
+     * Records that libass may have extracted inline fonts natively (for
+     * example from a Matroska track header) so {@link #onPlaylistReplaced()}
+     * still clears native fonts on media change.
+     */
+    void noteExternalNativeFontsLoaded(long expectedGeneration) {
+        synchronized (lock) {
+            if (retired.get() || expectedGeneration != mediaGeneration) return;
+            hasFonts = true;
+        }
+    }
+
     private boolean isLoadable(String name, byte[] data) {
         return name != null && !name.isEmpty()
                 && data != null && data.length > 0 && data.length <= maxSingleFontBytes;
@@ -148,6 +187,7 @@ final class AssFontSession {
             loadedFonts.clear();
             loadedFontBytes = 0L;
             loadedBundleBytes = 0L;
+            loadedInlineBytes = 0L;
             hasFonts = false;
             if (shouldClearNative) {
                 sink.clearNativeFonts();
@@ -165,6 +205,7 @@ final class AssFontSession {
             loadedFonts.clear();
             loadedFontBytes = 0L;
             loadedBundleBytes = 0L;
+            loadedInlineBytes = 0L;
             hasFonts = false;
             sink.release();
         }

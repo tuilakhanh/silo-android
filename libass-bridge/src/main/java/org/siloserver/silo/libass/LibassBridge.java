@@ -18,6 +18,7 @@ import androidx.media3.common.Tracks;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.extractor.text.CuesWithTiming;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.NoSampleRenderer;
 import androidx.media3.exoplayer.Renderer;
@@ -69,6 +70,7 @@ public final class LibassBridge {
 
     private final boolean renderingSupported;
     private final boolean embeddedFontsSupported;
+    private final AssOverlayRenderConfig renderConfig;
     /**
      * Recycled per player so native libass state and embedded Matroska font
      * attachments are explicitly released when their player is gone.
@@ -80,7 +82,8 @@ public final class LibassBridge {
     private Player.Listener activeMediaLifecycleListener;
     private AssHandler activeAssListener;
     /** The initialized player's selected ASS/SSA track, which may not have loaded yet, or null. */
-    private Format selectedAssFormat;
+    private volatile Format selectedAssFormat;
+    private volatile Consumer<String> subtitleRendererListener;
     /** Colour scale for the overlay, 0.1..1; kept so a later overlay starts dimmed. */
     private float brightness = 1f;
     /** The colour filter for {@link #brightness}; null at full brightness. */
@@ -97,6 +100,11 @@ public final class LibassBridge {
     };
 
     public LibassBridge(boolean preferOpenGl) {
+        this(preferOpenGl, AssOverlayRenderConfig.standard());
+    }
+
+    public LibassBridge(boolean preferOpenGl, AssOverlayRenderConfig renderConfig) {
+        this.renderConfig = Objects.requireNonNull(renderConfig, "renderConfig");
         renderingSupported = probeNativeRuntime();
         embeddedFontsSupported = renderingSupported && probeMatroskaIntegration();
         if (renderingSupported) {
@@ -104,13 +112,43 @@ public final class LibassBridge {
                     ? AssRenderType.OVERLAY_OPEN_GL
                     : AssRenderType.OVERLAY_CANVAS;
             handlerSlot = new HandlerSlot<>(
-                    () -> new ManagedHandler(renderType),
+                    () -> new ManagedHandler(renderType, this.renderConfig),
                     ManagedHandler::retire
             );
             parserFactory = buildParserFactory();
         } else {
             handlerSlot = null;
             parserFactory = new DefaultSubtitleParserFactory();
+        }
+    }
+
+    public AssOverlayRenderConfig getRenderConfig() {
+        return renderConfig;
+    }
+
+    /**
+     * Human-readable subtitle renderer label for the playback stats HUD.
+     * Reflects the currently selected track rather than a static capability.
+     */
+    public String getActiveSubtitleRendererLabel() {
+        return isRenderingSelectedTrack() ? "libass" : "Media3Text";
+    }
+
+    /**
+     * Registers a listener notified whenever {@link #getActiveSubtitleRendererLabel()}
+     * may have changed (track selection, media transition, or player teardown).
+     */
+    public void setSubtitleRendererListener(Consumer<String> listener) {
+        subtitleRendererListener = listener;
+        if (listener != null) {
+            listener.accept(getActiveSubtitleRendererLabel());
+        }
+    }
+
+    private void notifySubtitleRendererChanged() {
+        Consumer<String> listener = subtitleRendererListener;
+        if (listener != null) {
+            listener.accept(getActiveSubtitleRendererLabel());
         }
     }
 
@@ -184,6 +222,7 @@ public final class LibassBridge {
         activeAssListener = null;
         selectedAssFormat = null;
         retireOverlay();
+        notifySubtitleRendererChanged();
     }
 
     /**
@@ -217,7 +256,27 @@ public final class LibassBridge {
                     return media3Factory.create(format);
                 }
                 try {
-                    return current.assFactory.create(format);
+                    SubtitleParser parser = current.assFactory.create(format);
+                    if (!MimeTypes.TEXT_SSA.equals(format.sampleMimeType)) {
+                        return parser;
+                    }
+                    long generation = current.fontSession.currentMediaGeneration();
+                    boolean embeddedInMatroska =
+                            MimeTypes.VIDEO_MATROSKA.equals(format.containerMimeType);
+                    if (embeddedInMatroska) {
+                        for (byte[] initData : format.initializationData) {
+                            if (AssInlineFontExtractor.containsFontsSection(initData, 0, initData.length)) {
+                                current.fontSession.noteExternalNativeFontsLoaded(generation);
+                                break;
+                            }
+                        }
+                        return parser;
+                    }
+                    return new InlineFontExtractingSubtitleParser(
+                            parser,
+                            current.fontSession,
+                            generation
+                    );
                 } catch (IllegalStateException retiredRace) {
                     if (current.isRetired()) {
                         return media3Factory.create(format);
@@ -351,6 +410,8 @@ public final class LibassBridge {
                         || reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                     current.fontSession.onPlaylistReplaced();
                 }
+                selectedAssFormat = null;
+                notifySubtitleRendererChanged();
             }
 
             @Override
@@ -366,6 +427,7 @@ public final class LibassBridge {
                     current.handler.onTracksChanged(Tracks.EMPTY);
                 }
                 selectedAssFormat = selected;
+                notifySubtitleRendererChanged();
             }
         };
         activeMediaLifecycleListener = lifecycleListener;
@@ -785,8 +847,13 @@ public final class LibassBridge {
         final AssSubtitleParserFactory assFactory;
         final AssFontSession fontSession;
 
-        private ManagedHandler(AssRenderType renderType) {
-            this.handler = new AssHandler(renderType, new AssHandlerConfig());
+        private ManagedHandler(AssRenderType renderType, AssOverlayRenderConfig renderConfig) {
+            AssHandlerConfig config = new AssHandlerConfig(
+                    renderConfig.glyphCacheLimit(),
+                    renderConfig.cacheSizeMb(),
+                    renderConfig.maxRenderPixels()
+            );
+            this.handler = new AssHandler(renderType, config);
             this.assFactory = new AssSubtitleParserFactory(handler);
             this.fontSession = new AssFontSession(new AssFontSession.NativeSink() {
                 @Override
@@ -817,6 +884,70 @@ public final class LibassBridge {
 
         void retire() {
             fontSession.retire();
+        }
+    }
+
+    /**
+     * Wraps a sidecar ASS/SSA {@link SubtitleParser} so inline {@code [Fonts]}
+     * payloads are decoded once into {@link AssFontSession} (deduplicated,
+     * budget-checked, and cleared on playlist replacement) and stripped before
+     * libass parses the script.
+     */
+    private static final class InlineFontExtractingSubtitleParser implements SubtitleParser {
+        private final SubtitleParser delegate;
+        private final AssFontSession fontSession;
+        private final long mediaGeneration;
+
+        private InlineFontExtractingSubtitleParser(
+                SubtitleParser delegate,
+                AssFontSession fontSession,
+                long mediaGeneration
+        ) {
+            this.delegate = delegate;
+            this.fontSession = fontSession;
+            this.mediaGeneration = mediaGeneration;
+        }
+
+        @Override
+        public int getCueReplacementBehavior() {
+            return delegate.getCueReplacementBehavior();
+        }
+
+        @Override
+        public void parse(
+                byte[] data,
+                int offset,
+                int length,
+                OutputOptions outputOptions,
+                androidx.media3.common.util.Consumer<CuesWithTiming> output
+        ) {
+            AssInlineFontExtractor.Result extracted = AssInlineFontExtractor.extract(
+                    data,
+                    offset,
+                    length,
+                    (name, fontBytes) -> fontSession.addInlineFontIfCurrent(
+                            mediaGeneration,
+                            name,
+                            fontBytes
+                    ),
+                    fontSession.maxSingleFontBytes()
+            );
+            if (extracted.foundFontsSection && extracted.strippedScript != null) {
+                delegate.parse(
+                        extracted.strippedScript,
+                        0,
+                        extracted.strippedScript.length,
+                        outputOptions,
+                        output
+                );
+            } else {
+                delegate.parse(data, offset, length, outputOptions, output);
+            }
+        }
+
+        @Override
+        public void reset() {
+            delegate.reset();
         }
     }
 

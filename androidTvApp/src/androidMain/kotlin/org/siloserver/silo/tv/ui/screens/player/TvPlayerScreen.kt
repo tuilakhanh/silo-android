@@ -650,6 +650,9 @@ fun TvPlayerScreen(
     LaunchedEffect(videoBackend) {
         videoBackend?.connectionPath?.collect(viewModel::onConnectionPath)
     }
+    LaunchedEffect(videoBackend) {
+        videoBackend?.subtitleRendererLabel?.collect(viewModel::onSubtitleRendering)
+    }
     // The decoder's output range, for subtitle brightness. A reading from a
     // mount other than the backend's current one counts as unknown. It is
     // keyed by the nonce actually mounted: between a new plan and its mount,

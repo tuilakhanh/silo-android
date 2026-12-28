@@ -889,6 +889,9 @@ fun PlayerScreen(
     LaunchedEffect(videoBackend) {
         videoBackend?.connectionPath?.collect(viewModel::onConnectionPath)
     }
+    LaunchedEffect(videoBackend) {
+        videoBackend?.subtitleRendererLabel?.collect(viewModel::onSubtitleRendering)
+    }
 
     val latestVideoBackend by rememberUpdatedState(videoBackend)
     // The player only while it holds what this screen mounted. Every screen

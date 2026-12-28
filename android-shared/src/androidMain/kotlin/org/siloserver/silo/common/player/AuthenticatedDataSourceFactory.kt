@@ -635,6 +635,12 @@ internal fun normalizeSubripDataIfNeeded(raw: ByteArray): ByteArray =
     normalizeSubripPayloadIfNeeded(raw, 0, raw.size) ?: raw
 
 internal const val MAX_SUBTITLE_BYTES = 32L * 1024 * 1024
+/**
+ * Ceiling for sidecar ASS/SSA scripts, which may carry UUencoded inline
+ * `[Fonts]` blocks (~33% expansion over raw TTF/OTF bytes). Decoded fonts
+ * remain bounded by `AssFontSession.MAX_INLINE_FONT_BYTES` (64 MiB).
+ */
+internal const val MAX_ASS_SUBTITLE_BYTES = 96L * 1024 * 1024
 private const val DEFAULT_SUBRIP_READ_BUFFER_SIZE = 16 * 1024
 
 /**

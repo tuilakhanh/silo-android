@@ -81,4 +81,30 @@ public final class AssFontSessionTest {
         session.onPlaylistReplaced();
         assertEquals(0, sink.clearNativeFontCalls);
     }
+
+    @Test
+    public void inlineFontsUseDedicatedBudgetDeduplicateAndTriggerClearOnPlaylistReplace() {
+        RecordingSink sink = new RecordingSink();
+        sink.nativeAssInitialized = true;
+        AssFontSession session = new AssFontSession(sink, /* maxSingleFontBytes= */ 16, /* maxTotalFontBytes= */ 8);
+        long gen = session.currentMediaGeneration();
+
+        // Exhaust container budget completely.
+        assertTrue(session.addFontIfCurrent(gen, "mkv.ttf", new byte[] {1, 2, 3, 4, 5, 6, 7, 8}));
+        assertFalse(session.addFontIfCurrent(gen, "mkv2.ttf", new byte[] {9}));
+
+        // Inline [Fonts] still fits under its separate budget and deduplicates retries.
+        byte[] inlineData = new byte[] {10, 20, 30, 40};
+        assertTrue(session.addInlineFontIfCurrent(gen, "inline.ttf", inlineData));
+        assertFalse(session.addInlineFontIfCurrent(gen, "inline.ttf", inlineData));
+
+        // Playlist replacement clears native fonts even if only inline fonts were loaded.
+        session.onPlaylistReplaced();
+        assertEquals(1, sink.clearNativeFontCalls);
+
+        long gen2 = session.currentMediaGeneration();
+        session.noteExternalNativeFontsLoaded(gen2);
+        session.onPlaylistReplaced();
+        assertEquals(2, sink.clearNativeFontCalls);
+    }
 }

@@ -1,0 +1,180 @@
+package org.siloserver.silo.libass;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+public final class AssInlineFontExtractorTest {
+
+    /** Encodes raw bytes using the SSA v4+ / ASS 6-bit offset-33 format. */
+    private static String uuencodeAss(byte[] raw, int wrapColumns) {
+        StringBuilder out = new StringBuilder();
+        int col = 0;
+        int i = 0;
+        while (i + 3 <= raw.length) {
+            int v = ((raw[i] & 0xFF) << 16)
+                    | ((raw[i + 1] & 0xFF) << 8)
+                    | (raw[i + 2] & 0xFF);
+            i += 3;
+            col = appendChar(out, (char) (((v >>> 18) & 0x3F) + 33), col, wrapColumns);
+            col = appendChar(out, (char) (((v >>> 12) & 0x3F) + 33), col, wrapColumns);
+            col = appendChar(out, (char) (((v >>> 6) & 0x3F) + 33), col, wrapColumns);
+            col = appendChar(out, (char) ((v & 0x3F) + 33), col, wrapColumns);
+        }
+        int rem = raw.length - i;
+        if (rem == 1) {
+            int v = (raw[i] & 0xFF) << 16;
+            col = appendChar(out, (char) (((v >>> 18) & 0x3F) + 33), col, wrapColumns);
+            appendChar(out, (char) (((v >>> 12) & 0x3F) + 33), col, wrapColumns);
+        } else if (rem == 2) {
+            int v = ((raw[i] & 0xFF) << 16) | ((raw[i + 1] & 0xFF) << 8);
+            col = appendChar(out, (char) (((v >>> 18) & 0x3F) + 33), col, wrapColumns);
+            col = appendChar(out, (char) (((v >>> 12) & 0x3F) + 33), col, wrapColumns);
+            appendChar(out, (char) (((v >>> 6) & 0x3F) + 33), col, wrapColumns);
+        }
+        return out.toString();
+    }
+
+    private static int appendChar(StringBuilder out, char ch, int col, int wrapColumns) {
+        out.append(ch);
+        col++;
+        if (wrapColumns > 0 && col >= wrapColumns) {
+            out.append("\r\n");
+            return 0;
+        }
+        return col;
+    }
+
+    @Test
+    public void roundTripsAllLengthsIncludingPartialFinalGroupsAndSpecialChars() {
+        // Specifically include bytes that encode to ';' (value 26 -> 0x68..), '[' (58), ']' (60), '!' (0), '`' (63).
+        byte[] sample1 = new byte[] {(byte) 0x68}; // rem=1 -> 2 encoded chars, starts with ';'
+        byte[] sample2 = new byte[] {(byte) 0xE8, (byte) 0xF0}; // rem=2 -> 3 encoded chars, starts with '['
+        byte[] sample3 = new byte[256];
+        for (int i = 0; i < sample3.length; i++) {
+            sample3[i] = (byte) i;
+        }
+
+        for (byte[] sample : new byte[][] {sample1, sample2, sample3}) {
+            String encoded = uuencodeAss(sample, 0);
+            byte[] encodedBytes = encoded.getBytes(StandardCharsets.US_ASCII);
+            byte[] decoded = AssInlineFontExtractor.decodeUuencodedFont(encodedBytes, encodedBytes.length);
+            assertArrayEquals(sample, decoded);
+        }
+
+        // Invalid length (mod 4 == 1) returns null without throwing.
+        byte[] bad = "ABCDE".getBytes(StandardCharsets.US_ASCII);
+        assertNull(AssInlineFontExtractor.decodeUuencodedFont(bad, bad.length));
+    }
+
+    @Test
+    public void extractsMultipleFontsIncludingSemicolonAndBracketLinesAndPreservesSurroundingSections() {
+        byte[] fontA = new byte[121]; // rem=1
+        byte[] fontB = new byte[122]; // rem=2
+        // Force first byte of fontA to encode to ';' (26 << 2 = 104 = 0x68)
+        fontA[0] = 0x68;
+        for (int i = 1; i < fontA.length; i++) fontA[i] = (byte) (i * 7 + 3);
+        // Force first byte of fontB to encode to '[' (58 << 2 = 232 = 0xE8)
+        fontB[0] = (byte) 0xE8;
+        for (int i = 1; i < fontB.length; i++) fontB[i] = (byte) (255 - i);
+
+        String script = "\uFEFF[Script Info]\r\n"
+                + "Title: Embedded Font Test\r\n"
+                + "\r\n"
+                + "[Fonts]\r\n"
+                + "fontname: CustomTitle_0.ttf\r\n"
+                + uuencodeAss(fontA, 80) + "\r\n"
+                + "fontname: DialogueSans_B0.otf\r\n"
+                + uuencodeAss(fontB, 80) + "\r\n"
+                + "[Events]\r\n"
+                + "Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Hello\r\n";
+        byte[] bytes = script.getBytes(StandardCharsets.UTF_8);
+
+        assertTrue(AssInlineFontExtractor.containsFontsSection(bytes, 0, bytes.length));
+
+        List<String> names = new ArrayList<>();
+        List<byte[]> payloads = new ArrayList<>();
+        AssInlineFontExtractor.Result result = AssInlineFontExtractor.extract(
+                bytes,
+                0,
+                bytes.length,
+                (name, data) -> {
+                    names.add(name);
+                    payloads.add(data);
+                    return true;
+                },
+                AssFontSession.MAX_SINGLE_FONT_BYTES
+        );
+
+        assertTrue(result.foundFontsSection);
+        assertEquals(2, result.decodedFontCount);
+        assertEquals(2, result.acceptedFontCount);
+        assertEquals("CustomTitle_0.ttf", names.get(0));
+        assertEquals("DialogueSans_B0.otf", names.get(1));
+        assertArrayEquals(fontA, payloads.get(0));
+        assertArrayEquals(fontB, payloads.get(1));
+
+        assertNotNull(result.strippedScript);
+        String stripped = new String(result.strippedScript, StandardCharsets.UTF_8);
+        assertTrue(stripped.contains("[Script Info]"));
+        assertTrue(stripped.contains("[Events]"));
+        assertTrue(stripped.contains("Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Hello"));
+        assertFalse(stripped.contains("[Fonts]"));
+        assertFalse(stripped.contains("fontname:"));
+    }
+
+    @Test
+    public void scriptWithoutFontsSectionReturnsNoneWithoutCopying() {
+        byte[] script = ("[Script Info]\nPlayResX: 1920\n[Events]\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hi\n")
+                .getBytes(StandardCharsets.UTF_8);
+        assertFalse(AssInlineFontExtractor.containsFontsSection(script, 0, script.length));
+        AssInlineFontExtractor.Result result = AssInlineFontExtractor.extract(
+                script, 0, script.length, (n, d) -> true, AssFontSession.MAX_SINGLE_FONT_BYTES
+        );
+        assertFalse(result.foundFontsSection);
+        assertNull(result.strippedScript);
+    }
+
+    @Test
+    public void enforcesSingleFontByteCapAndStripsOversizedFontBlock() {
+        byte[] smallFont = new byte[] {1, 2, 3, 4, 5, 6};
+        byte[] hugeFont = new byte[64];
+        for (int i = 0; i < hugeFont.length; i++) hugeFont[i] = (byte) i;
+
+        String script = "[Script Info]\n[Fonts]\n"
+                + "fontname: huge.ttf\n" + uuencodeAss(hugeFont, 80) + "\n"
+                + "fontname: small.ttf\n" + uuencodeAss(smallFont, 80) + "\n"
+                + "[Events]\n";
+        byte[] bytes = script.getBytes(StandardCharsets.UTF_8);
+
+        List<String> names = new ArrayList<>();
+        List<byte[]> payloads = new ArrayList<>();
+        AssInlineFontExtractor.Result result = AssInlineFontExtractor.extract(
+                bytes,
+                0,
+                bytes.length,
+                (name, data) -> {
+                    names.add(name);
+                    payloads.add(data);
+                    return true;
+                },
+                /* maxSingleFontBytes= */ 16
+        );
+
+        assertTrue(result.foundFontsSection);
+        assertEquals(1, result.decodedFontCount);
+        assertEquals(1, names.size());
+        assertEquals("small.ttf", names.get(0));
+        assertArrayEquals(smallFont, payloads.get(0));
+        assertFalse(new String(result.strippedScript, StandardCharsets.UTF_8).contains("[Fonts]"));
+    }
+}
