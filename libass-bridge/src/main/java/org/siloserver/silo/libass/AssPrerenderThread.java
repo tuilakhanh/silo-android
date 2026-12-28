@@ -87,6 +87,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private final LongSupplier subtitleOffsetUs;
     private final LongSupplier bufferedPositionUs;
     private final BooleanSupplier isPlaying;
+    private final BooleanSupplier reducedPowerMode;
     private final Consumer<int[]> deferredTextureDeleter;
     private final OverlayFrameStats stats;
 
@@ -124,6 +125,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             LongSupplier subtitleOffsetUs,
             LongSupplier bufferedPositionUs,
             BooleanSupplier isPlaying,
+            BooleanSupplier reducedPowerMode,
             Consumer<int[]> deferredTextureDeleter,
             OverlayFrameStats stats
     ) {
@@ -132,6 +134,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         this.subtitleOffsetUs = subtitleOffsetUs;
         this.bufferedPositionUs = bufferedPositionUs;
         this.isPlaying = isPlaying;
+        this.reducedPowerMode = reducedPowerMode;
         this.deferredTextureDeleter = deferredTextureDeleter;
         this.stats = stats;
         this.frameQueue = new SubtitleFrameQueue<>(frame -> frame.release(deferredTextureDeleter));
@@ -320,7 +323,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private void scheduleLookahead() {
         Handler h = workerHandler;
         if (h == null || stopping) return;
-        if (!isPlaying.getAsBoolean()) return;
+        if (!isPlaying.getAsBoolean() || reducedPowerMode.getAsBoolean()) return;
         if (System.nanoTime() < speculationPausedUntilNs) return;
         if (!h.hasMessages(MSG_LOOKAHEAD)) {
             h.sendEmptyMessage(MSG_LOOKAHEAD);
@@ -431,7 +434,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
 
     private void processLookaheadBurst() {
         if (stopping || pendingUrgent.get() != null) return;
-        if (!isPlaying.getAsBoolean()) return;
+        if (!isPlaying.getAsBoolean() || reducedPowerMode.getAsBoolean()) return;
         if (System.nanoTime() < speculationPausedUntilNs) return;
 
         long anchor = anchorVideoPtsUs;

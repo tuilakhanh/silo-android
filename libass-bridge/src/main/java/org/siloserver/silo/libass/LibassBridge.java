@@ -101,6 +101,7 @@ public final class LibassBridge {
     private WeakReference<View> dimmedChild = new WeakReference<>(null);
     private Paint dimmedChildPaint;
     private boolean overlayHidden;
+    private boolean pictureInPictureActive;
 
     private final Player.Listener frameSizeSyncListener = new Player.Listener() {
         @Override
@@ -588,6 +589,20 @@ public final class LibassBridge {
         if (overlay != null) overlay.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
     }
 
+    /**
+     * Tells the frame-synced overlay whether the player is currently in
+     * Picture-in-Picture so speculative lookahead pauses in the small window
+     * and resumes cleanly upon expanding back to full screen.
+     */
+    public void setPictureInPictureActive(boolean active) {
+        if (pictureInPictureActive == active) return;
+        pictureInPictureActive = active;
+        FrameSyncedAssOverlayView frameOverlay = frameOverlayRef.get();
+        if (frameOverlay != null) {
+            frameOverlay.setReducedPowerMode(active);
+        }
+    }
+
     /** Adds one libass overlay beneath Media3's normal text cue layer. */
     public void attachTo(SubtitleView host) {
         ManagedHandler current = currentHandler();
@@ -607,7 +622,11 @@ public final class LibassBridge {
         }
         legacyOverlayRef = new WeakReference<>(null);
 
+        FrameSyncedAssOverlayView previous = frameOverlayRef.get();
         FrameSyncedAssOverlayView overlay = findFrameOverlay(host);
+        if (previous != null && previous != overlay) {
+            previous.releaseOverlay();
+        }
         if (overlay == null) {
             overlay = new FrameSyncedAssOverlayView(
                     host.getContext(),
@@ -631,6 +650,7 @@ public final class LibassBridge {
         frameOverlayRef = new WeakReference<>(overlay);
         overlay.setBrightness(brightness);
         overlay.setOverlayHidden(overlayHidden);
+        overlay.setReducedPowerMode(pictureInPictureActive);
         if (initializedPlayer != null) {
             overlay.bindPlayer(initializedPlayer);
         }

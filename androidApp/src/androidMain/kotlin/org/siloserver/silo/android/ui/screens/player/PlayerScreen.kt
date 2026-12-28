@@ -330,6 +330,9 @@ fun PlayerScreen(
     val sessionState by viewModel.sessionState.collectAsState()
     val pictureInPictureEnabled by playerSettingsStore.pictureInPictureEnabledFlow.collectAsState(initial = true)
     val isInPictureInPictureMode by pictureInPictureCoordinator.isInPictureInPictureMode.collectAsState()
+    LaunchedEffect(isInPictureInPictureMode) {
+        subtitleManager.setInPictureInPicture(isInPictureInPictureMode)
+    }
     // Picture in picture and the background show no pills, so a buffering
     // pill waits there with its timer frozen, as behind a higher-priority pill.
     DisposableEffect(lifecycleOwner, isInPictureInPictureMode) {

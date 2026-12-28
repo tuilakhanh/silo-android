@@ -43,6 +43,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private final AtomicLong lastVideoPtsUs = new AtomicLong(C.TIME_UNSET);
     private final AtomicLong bufferedPositionUs = new AtomicLong(0L);
     private final AtomicBoolean playing = new AtomicBoolean(false);
+    private final AtomicBoolean reducedPowerMode = new AtomicBoolean(false);
 
     private ExoPlayer attachedPlayer;
     private AssGlDisplayThread displayThread;
@@ -198,6 +199,23 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         }
     }
 
+    /**
+     * Pauses speculative lookahead prerendering while in Picture-in-Picture so
+     * a small floating window does not burn background CPU/VRAM, then resumes
+     * and redraws immediately upon returning to full screen.
+     */
+    void setReducedPowerMode(boolean reduced) {
+        if (reducedPowerMode.getAndSet(reduced) == reduced) return;
+        if (reduced) {
+            AssGlDisplayThread thread = displayThread;
+            if (thread != null) {
+                thread.invalidateContent();
+            }
+        } else {
+            invalidateAndRedrawCurrentPosition();
+        }
+    }
+
     void notifySubtitleOffsetChanged() {
         AssGlDisplayThread thread = displayThread;
         if (thread != null) {
@@ -290,6 +308,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
                 subtitleOffsetUs,
                 bufferedPositionUs::get,
                 playing::get,
+                reducedPowerMode::get,
                 textureIds -> {
                     AssGlDisplayThread active = threadHolder[0];
                     if (active != null) {

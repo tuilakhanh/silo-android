@@ -141,6 +141,14 @@ class SubtitleManager(
             videoRectSyncs.values.forEach { it.coveringTrack = value }
         }
 
+    /**
+     * Informs the libass overlay when the player enters or leaves phone
+     * Picture-in-Picture so speculative lookahead pauses while minimized.
+     */
+    fun setInPictureInPicture(active: Boolean) {
+        libassBridge?.setPictureInPictureActive(active)
+    }
+
     /** Drawn from the player's clock beside whatever the first subtitle is; see [placeSecondaryCue]. */
     var secondaryTrack: ClockedCueTrack? = null
         set(value) {
@@ -420,6 +428,9 @@ class SubtitleManager(
      */
     fun syncSubtitleVideoBounds(playerView: PlayerView) {
         playerView.subtitleView?.let { libassBridge?.attachTo(it) }
+        libassBridge?.overlayStatsSummary?.let { summary ->
+            SubDiag.log("libass overlay stats: $summary")
+        }
         val existing = videoRectSyncs[playerView]
         val sync = if (existing?.isDisposed == true || existing == null) {
             SubtitleVideoRectSync(

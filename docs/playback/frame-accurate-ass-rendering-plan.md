@@ -1,6 +1,6 @@
 # Frame-Accurate ASS Subtitle Rendering: Research, Evaluation, and Plan
 
-Status: **research and implementation plan (no runtime changes yet)**.
+Status: **Stages 0–3 implemented on Silo Android** (pure Java 21 inside `:libass-bridge` over pinned `ass-media:0.5.1` / `ass-kt:0.5.1`, preserving `AGPL-3.0-or-later` + `PLATFORM-EXCEPTION.md`). On-device phone and Android TV hardware qualification remains pending.
 
 This document evaluates how [`Gladtbam/koi-tv`](https://github.com/Gladtbam/koi-tv)
 achieves frame-accurate `libass` subtitle rendering on Android without breaking
@@ -467,15 +467,62 @@ stalling video.
 
 ---
 
-## 8. Open Decisions Before Starting Implementation
+## 8. Implementation Status & Remaining Hardware Qualification
 
-1. **Rollout scope**: Ship Phase 1 + 2 on **Android TV first** (full-screen
-   `SurfaceView`, lowest UI risk) before enabling on **phone** (PiP / foldable /
-   animated viewport risk), or roll out on both simultaneously behind a debug
-   flag?
-2. **`:libass-bridge` language**: Keep `:libass-bridge` Java-only or enable
-   Kotlin internally (now that Silo compiles Kotlin 2.5) while keeping its
-   exported API Java/Media3-only?
-3. **ASS rendering preference**: Should Silo also expose a user setting to
+Implemented across staged commits:
+
+- **Stage 0 (Inline `[Fonts]`, tiered config, HLS capability, live Stats HUD):**
+  - `AssInlineFontExtractor` extracts UUencoded `[Fonts]` blocks from sidecar
+    `.ass` scripts into `AssFontSession` (deduplicated, 16 MiB/font, 64 MiB
+    dedicated inline budget, cleared on playlist replacement) and strips
+    `[Fonts]` before passing the script to `AssTrack.readBuffer(...)` to avoid
+    native libass font duplication. Sidecar `.ass` reads use a 96 MiB ceiling
+    (`MAX_ASS_SUBTITLE_BYTES`) to accommodate ~33% UUencoding expansion.
+  - `AssOverlayRenderConfig` scales libass cache (`32 / 64 / 128 MiB`) and
+    render pixel cap (`720p` on low-RAM devices, `1080p` standard) from device
+    memory signals.
+  - `PlaybackCapabilityDetector` advertises `fontAttachments = libassRendering`
+    on `DELIVERY_CLASS_HLS`.
+  - Both phone and TV stats HUDs report the live active subtitle renderer
+    (`libass (frame-synced)`, `libass (legacy)`, or `Media3Text`).
+- **Stage 1 (Frame-synced `SurfaceView` GL overlay):**
+  - Clean-room `SubtitleFrame`, `AssGlDisplayThread`, and
+    `FrameSyncedAssOverlayView` (`setZOrderMediaOverlay(true)`,
+    `PixelFormat.TRANSLUCENT`, resolution-capped `SurfaceHolder.setFixedSize`,
+    `ExoPlayer.setVideoFrameMetadataListener`, `EGLExt.eglPresentationTimeANDROID`,
+    shader-based brightness dimming & top-center TV controls-lift scaling,
+    synchronous `surfaceDestroyed` teardown, and automatic fallback to legacy
+    `AssSubtitleView` + `SiloLibassRenderer` on fatal EGL failure).
+- **Stage 2 (Lookahead prerenderer, adaptive quality, and JVM unit tests):**
+  - Clean-room `FrameIntervalEstimator`, `SubtitleFrameQueue` (with
+    identity-deduplicated byte accounting), `AdaptiveSubtitleLevelController`
+    (1.0 → 0.75 → 0.50 → 0.50 half-rate with exponential recovery backoff),
+    `OverlayFrameStats`, and `AssPrerenderThread` (shared EGL ES 2.0 context +
+    `glFinish()` with graceful `ALPHA_8` bitmap fallback, urgent miss
+    preemption, buffered-position clamping, and VFR misprediction pause).
+- **Stage 3 (Phone/TV polish & diagnostics):**
+  - Phone Picture-in-Picture reduced-power mode pauses speculative lookahead in
+    the small PiP window and resumes cleanly on full-screen return; zombie
+    overlays are released on surface recovery; `SubDiag` logs compact overlay
+    frame stats when enabled (`adb shell setprop log.tag.SUBDIAG DEBUG`).
+
+### Remaining On-Device Verification Checklist
+
+- [ ] **Frame accuracy (Direct Play MKV & external `.ass`):** Verify 0-frame
+      transitions on 23.976fps and 60fps typesetting/karaoke on phone and TV.
+- [ ] **Inline ASS `[Fonts]`:** Verify sidecar `.ass` with embedded `[Fonts]`
+      renders with authored typefaces and releases fonts on playlist replacement.
+- [ ] **HDR dimming & TV controls lift:** Confirm smooth dimming via
+      `uBrightness` and unclipped top-center scaling via `uLiftScale`.
+- [ ] **Phone PiP & surface recovery:** Enter/exit PiP and trigger surface
+      recovery without z-order glitches or leaked listeners.
+- [ ] **Low-RAM Android TV stress test:** Confirm smooth adaptive step-down
+      under heavy `\be`/`\blur`/vector signs without dropped video frames.
+
+### Open Follow-Up Decisions
+
+1. **ASS rendering preference**: Should Silo also expose a user setting to
    switch ASS between `libass` and `Media3Text` (for battery saving / custom
    font overrides), and if so, coordinate with Apple/Web/Roku parity?
+2. **`ass-media` `0.6.x` upgrade**: Evaluate VSFilter YCbCr color mangling and
+   `dropAllAnimations` once a stable release ships.
