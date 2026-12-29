@@ -34,6 +34,7 @@ internal class StreamingAssExtractor(
     private val sourceFormat: Format,
     private val cueReplacementBehavior: Int,
     private val maxBytes: Long,
+    private val onLoadingChanged: ((Boolean) -> Unit)? = null,
 ) : Extractor {
     private val readBuffer = ByteArray(READ_BUFFER_BYTES)
     private var pendingLine = ByteArray(INITIAL_PENDING_LINE_BYTES)
@@ -44,6 +45,7 @@ internal class StreamingAssExtractor(
     private var remainingSkipBytes = 0L
     private var alignToNextLine = false
     private var parsedComplete = false
+    private var reportedLoading = false
 
     private val seekMap = IndexSeekMap(
         longArrayOf(0L),
@@ -68,7 +70,16 @@ internal class StreamingAssExtractor(
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
         if (parsedComplete) return Extractor.RESULT_END_OF_INPUT
+        setLoading(true)
+        return try {
+            readNextChunk(input)
+        } catch (error: Throwable) {
+            setLoading(false)
+            throw error
+        }
+    }
 
+    private fun readNextChunk(input: ExtractorInput): Int {
         val read = input.read(readBuffer, 0, readBuffer.size)
         if (read == C.RESULT_END_OF_INPUT) {
             if (remainingSkipBytes > 0L) {
@@ -84,6 +95,7 @@ internal class StreamingAssExtractor(
             parsedComplete = true
             pendingLine = ByteArray(0)
             sink.finish()
+            setLoading(false)
             org.siloserver.silo.common.player.SubDiag.log(
                 "streaming ASS complete bytes=$fedStreamOffset",
             )
@@ -185,8 +197,15 @@ internal class StreamingAssExtractor(
     }
 
     override fun release() {
+        setLoading(false)
         pendingLen = 0
         pendingLine = ByteArray(0)
+    }
+
+    private fun setLoading(active: Boolean) {
+        if (reportedLoading == active) return
+        reportedLoading = active
+        onLoadingChanged?.invoke(active)
     }
 
     private fun appendPendingOrThrow(src: ByteArray, off: Int, len: Int) {

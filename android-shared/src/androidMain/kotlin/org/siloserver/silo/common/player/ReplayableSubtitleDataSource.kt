@@ -48,6 +48,7 @@ internal class ReplayableSubtitleDataSourceFactory(
     private val diskCache: AssSidecarDiskCache? = null,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)? = null,
     private val stableCacheIdentity: String? = null,
+    private val onLoadingChanged: ((Boolean) -> Unit)? = null,
 ) : DataSource.Factory {
     private val cache = ReplayableSubtitleCache()
 
@@ -59,6 +60,7 @@ internal class ReplayableSubtitleDataSourceFactory(
         diskCache = diskCache,
         cachedFontReceiverFactory = cachedFontReceiverFactory,
         stableCacheIdentity = stableCacheIdentity,
+        onLoadingChanged = onLoadingChanged,
     )
 
     /**
@@ -152,6 +154,7 @@ private class ReplayableSubtitleDataSource(
     private val diskCache: AssSidecarDiskCache?,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)?,
     private val stableCacheIdentity: String?,
+    private val onLoadingChanged: ((Boolean) -> Unit)?,
 ) : DataSource {
     private var replay: ReplayableSubtitleEntry? = null
     private var replayDiskFile: RandomAccessFile? = null
@@ -225,77 +228,83 @@ private class ReplayableSubtitleDataSource(
         originalSpec: DataSpec,
         fetchSpec: DataSpec,
     ): ReplayableSubtitleEntry {
-        val startNs = System.nanoTime()
-        val declaredLength = upstream.open(fetchSpec)
-        upstreamOpen = true
-        val resolvedUri = upstream.uri ?: fetchSpec.uri
-        val responseHeaders = upstream.responseHeaders
-        val payload = try {
-            if (declaredLength >= 0L) {
-                checkedLimitedByteCount(
-                    currentBytes = 0L,
-                    additionalBytes = declaredLength,
-                    maxBytes = maxBytes,
-                    limitName = "subtitle",
-                )
-            }
-            val cachedHit = if (diskCache != null && cachedFontReceiverFactory != null) {
-                diskCache.tryLoad(
-                    uri = resolvedUri,
-                    responseHeaders = responseHeaders,
-                    declaredLength = declaredLength,
-                    stableIdentity = stableCacheIdentity,
-                    fontReceiver = cachedFontReceiverFactory.invoke(),
-                )
-            } else {
-                null
-            }
-            if (cachedHit != null) {
-                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                Log.i(
-                    SUBTITLE_LOAD_TAG,
-                    "ASS disk cache HIT: skipped ${declaredLength / (1024 * 1024)} MiB body download, " +
-                        "loaded ${cachedHit.fontCount} fonts (${cachedHit.fontBytes / (1024 * 1024)} MiB) + " +
-                        "${formatScriptSize(cachedHit.scriptBytes)} script in ${elapsedMs}ms",
-                )
-                ReplayPayload.OnDisk(cachedHit.scriptFile, cachedHit.scriptBytes)
-            } else {
-                loadFromUpstream(resolvedUri, responseHeaders, declaredLength, startNs)
-            }
-        } finally {
-            upstream.close()
-            upstreamOpen = false
-        }
-        val entry = ReplayableSubtitleEntry(
-            requestedUri = originalSpec.uri,
-            resolvedUri = resolvedUri,
-            responseHeaders = responseHeaders,
-            payload = payload,
-        )
-        var discardedPayload: ReplayPayload? = null
-        var sourceAlreadyReleased = false
-        val published = synchronized(cache) {
-            if (cache.released) {
-                sourceAlreadyReleased = true
-                entry
-            } else {
-                val current = cache.entry
-                if (current != null && current.requestedUri == originalSpec.uri) {
-                    discardedPayload = entry.payload
-                    current
+        val notifyLoading = onLoadingChanged != null && inlineFontStripperFactory != null
+        if (notifyLoading) onLoadingChanged?.invoke(true)
+        try {
+            val startNs = System.nanoTime()
+            val declaredLength = upstream.open(fetchSpec)
+            upstreamOpen = true
+            val resolvedUri = upstream.uri ?: fetchSpec.uri
+            val responseHeaders = upstream.responseHeaders
+            val payload = try {
+                if (declaredLength >= 0L) {
+                    checkedLimitedByteCount(
+                        currentBytes = 0L,
+                        additionalBytes = declaredLength,
+                        maxBytes = maxBytes,
+                        limitName = "subtitle",
+                    )
+                }
+                val cachedHit = if (diskCache != null && cachedFontReceiverFactory != null) {
+                    diskCache.tryLoad(
+                        uri = resolvedUri,
+                        responseHeaders = responseHeaders,
+                        declaredLength = declaredLength,
+                        stableIdentity = stableCacheIdentity,
+                        fontReceiver = cachedFontReceiverFactory.invoke(),
+                    )
                 } else {
-                    discardedPayload = current?.payload
-                    cache.entry = entry
+                    null
+                }
+                if (cachedHit != null) {
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    Log.i(
+                        SUBTITLE_LOAD_TAG,
+                        "ASS disk cache HIT: skipped ${declaredLength / (1024 * 1024)} MiB body download, " +
+                            "loaded ${cachedHit.fontCount} fonts (${cachedHit.fontBytes / (1024 * 1024)} MiB) + " +
+                            "${formatScriptSize(cachedHit.scriptBytes)} script in ${elapsedMs}ms",
+                    )
+                    ReplayPayload.OnDisk(cachedHit.scriptFile, cachedHit.scriptBytes)
+                } else {
+                    loadFromUpstream(resolvedUri, responseHeaders, declaredLength, startNs)
+                }
+            } finally {
+                upstream.close()
+                upstreamOpen = false
+            }
+            val entry = ReplayableSubtitleEntry(
+                requestedUri = originalSpec.uri,
+                resolvedUri = resolvedUri,
+                responseHeaders = responseHeaders,
+                payload = payload,
+            )
+            var discardedPayload: ReplayPayload? = null
+            var sourceAlreadyReleased = false
+            val published = synchronized(cache) {
+                if (cache.released) {
+                    sourceAlreadyReleased = true
                     entry
+                } else {
+                    val current = cache.entry
+                    if (current != null && current.requestedUri == originalSpec.uri) {
+                        discardedPayload = entry.payload
+                        current
+                    } else {
+                        discardedPayload = current?.payload
+                        cache.entry = entry
+                        entry
+                    }
                 }
             }
+            discardedPayload?.releaseOwnedResources()
+            if (sourceAlreadyReleased) {
+                entry.payload.releaseOwnedResources()
+                throw IOException("Subtitle data source factory was released during load")
+            }
+            return published
+        } finally {
+            if (notifyLoading) onLoadingChanged?.invoke(false)
         }
-        discardedPayload?.releaseOwnedResources()
-        if (sourceAlreadyReleased) {
-            entry.payload.releaseOwnedResources()
-            throw IOException("Subtitle data source factory was released during load")
-        }
-        return published
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {

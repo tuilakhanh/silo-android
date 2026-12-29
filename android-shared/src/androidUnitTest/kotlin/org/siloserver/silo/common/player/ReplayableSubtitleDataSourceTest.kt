@@ -53,11 +53,13 @@ class ReplayableSubtitleDataSourceTest {
             val payload = ByteArray(1_500_000) { idx -> ('A'.code + (idx % 26)).toByte() }
             val upstream = RecordingDataSourceFactory(payload, headers = emptyMap())
             val diskCache = AssSidecarDiskCache(cacheRoot = cacheRoot)
+            val loadingEvents = mutableListOf<Boolean>()
             val factory = ReplayableSubtitleDataSourceFactory(
                 upstreamFactory = upstream,
                 maxBytes = 10L * 1024L * 1024L,
                 inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
                 diskCache = diskCache,
+                onLoadingChanged = { loadingEvents += it },
             )
             val uri = Uri.parse("https://example.test/subtitles/heavy.ass")
 
@@ -66,6 +68,7 @@ class ReplayableSubtitleDataSourceTest {
                 assertContentEquals(payload, readAll())
                 close()
             }
+            assertEquals(listOf(true, false), loadingEvents)
 
             val ranged = factory.createDataSource()
             val rangeSpec = DataSpec.Builder()
