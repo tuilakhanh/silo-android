@@ -1179,7 +1179,6 @@ class SiloPlayerFactory(
                                 sourceFormat = outputFormat,
                                 cueReplacementBehavior = subtitleParserFactory.getCueReplacementBehavior(outputFormat),
                                 maxBytes = minOf(MAX_ASS_STRIPPED_SCRIPT_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),
-                                onLoadingChanged = onAssSidecarLoadingChanged,
                             ),
                         )
                     } else {
@@ -1205,17 +1204,12 @@ class SiloPlayerFactory(
                     ReplayableSubtitleDataSourceFactory(
                         upstreamFactory = dataSourceFactory,
                         maxBytes = minOf(MAX_ASS_SUBTITLE_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),
-                        inlineFontStripperFactory = { strippedSink, cacheObserver ->
-                            libassBridge.newInlineFontStripper(
-                                MAX_ASS_STRIPPED_SCRIPT_BYTES,
-                                strippedSink,
-                                cacheObserver,
-                            )
-                        },
+                        sidecarLoadScopeFactory = libassBridge::beginSidecarLoad,
+                        maxStrippedScriptBytes = MAX_ASS_STRIPPED_SCRIPT_BYTES,
                         diskCache = assSidecarDiskCache,
-                        cachedFontReceiverFactory = libassBridge::inlineFontReceiver,
                         stableCacheIdentity = stableCacheIdentity,
                         onLoadingChanged = onAssSidecarLoadingChanged,
+                        initiallySelected = false,
                     )
                 } else {
                     ReplayableSubtitleDataSourceFactory(dataSourceFactory, maxBytes = MAX_SUBTITLE_BYTES)
@@ -1260,6 +1254,7 @@ class SiloPlayerFactory(
                     .setCodecs(configuration.mimeType)
                     .build(),
                 onFreshLoad = retryPolicy::startFresh,
+                onSelectionChanged = { selected -> replayableFactory?.setSelected(selected) },
                 onSourcePrepared = { replayableFactory?.prepare() },
                 onSourceReleased = { replayableFactory?.release() },
             )

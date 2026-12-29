@@ -153,56 +153,6 @@ class StreamingAssExtractorTest {
         assertEquals(0, finishCalls)
     }
 
-    @Test
-    fun `keeps UTF-16LE chunks aligned to 2-byte code units even with CJK 0x0A and 0x0D bytes`() {
-        // U+4E0A ('上') encodes as 0x0A 0x4E in UTF-16LE; U+4E0D ('不') encodes as 0x0D 0x4E.
-        // Byte-wise ASCII scanning would split mid-code-unit on those bytes.
-        val script = buildString {
-            append("[Script Info]\r\nPlayResX: 1920\r\n[Events]\r\n")
-            repeat(2_000) { idx ->
-                append("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,上不Line $idx\r\n")
-            }
-        }
-        val bom = byteArrayOf(0xFF.toByte(), 0xFE.toByte())
-        val payload = bom + script.toByteArray(Charsets.UTF_16LE)
-        assertTrue(payload.size > 160_000)
-
-        val chunks = mutableListOf<ByteArray>()
-        var finishCalls = 0
-        val sink = object : LibassBridge.StreamingAssSink {
-            override fun feed(data: ByteArray, offset: Int, length: Int) {
-                chunks.add(data.copyOfRange(offset, offset + length))
-            }
-
-            override fun finish() {
-                finishCalls++
-            }
-        }
-        val extractor = StreamingAssExtractor(
-            sink = sink,
-            sourceFormat = Format.Builder().setSampleMimeType(MimeTypes.TEXT_SSA).build(),
-            cueReplacementBehavior = Format.CUE_REPLACEMENT_BEHAVIOR_MERGE,
-            maxBytes = 16L * 1024L * 1024L,
-        )
-        extractor.init(NoOpExtractorOutput())
-
-        readAll(extractor, payload)
-
-        assertTrue(chunks.size > 1)
-        for ((index, chunk) in chunks.withIndex()) {
-            assertEquals(0, chunk.size % 2, "UTF-16LE chunk $index split a 2-byte code unit")
-            assertTrue(
-                chunk.size >= 2 && chunk[chunk.size - 2] == '\n'.code.toByte() && chunk[chunk.size - 1] == 0.toByte(),
-                "UTF-16LE chunk $index did not end on a UTF-16LE newline",
-            )
-        }
-        val combined = java.io.ByteArrayOutputStream().apply {
-            chunks.forEach { write(it) }
-        }.toByteArray()
-        assertEquals(script, String(combined, 2, combined.size - 2, Charsets.UTF_16LE))
-        assertEquals(1, finishCalls)
-    }
-
     private fun openExtractorInput(bytes: ByteArray): DefaultExtractorInput {
         val ds = ByteArrayDataSource(bytes)
         ds.open(DataSpec(Uri.parse("https://example.test/sub.ass")))

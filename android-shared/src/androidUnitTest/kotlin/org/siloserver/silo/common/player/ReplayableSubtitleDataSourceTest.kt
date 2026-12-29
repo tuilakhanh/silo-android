@@ -750,6 +750,95 @@ class ReplayableSubtitleDataSourceTest {
         factory.release()
     }
 
+    @Test
+    fun `loading indicator gates on track selection and clears cleanly on deselect or close`() {
+        val payload = "[Events]\nDialogue: ok\n".encodeToByteArray()
+        val upstream = RecordingDataSourceFactory(payload, headers = emptyMap())
+        val events = mutableListOf<Boolean>()
+        val factory = ReplayableSubtitleDataSourceFactory(
+            upstreamFactory = upstream,
+            maxBytes = 10L * 1024L * 1024L,
+            inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
+            onLoadingChanged = { events += it },
+            initiallySelected = false,
+        )
+        val uri = Uri.parse("https://example.test/subtitles/loading-gate.ass")
+
+        // Unselected preloaded sidecar must never surface loading indicator.
+        val probe = factory.createDataSource()
+        probe.open(DataSpec(uri))
+        assertTrue(events.isEmpty(), "Unselected sidecar must not show loading indicator")
+
+        // Selecting while open shows loading; deselecting clears it immediately even before close().
+        factory.setSelected(true)
+        assertEquals(listOf(true), events)
+        factory.setSelected(false)
+        assertEquals(listOf(true, false), events)
+        probe.close()
+        assertEquals(listOf(true, false), events)
+
+        // Normal selected open -> close emits balanced true/false and never sticks.
+        factory.setSelected(true)
+        val selectedReader = factory.createDataSource()
+        selectedReader.open(DataSpec(uri))
+        assertEquals(listOf(true, false, true), events)
+        selectedReader.close()
+        assertEquals(listOf(true, false, true, false), events)
+        factory.release()
+    }
+
+    @Test
+    fun `transcodes UTF-16LE and UTF-16BE ASS sidecars to UTF-8 before stripping and parsing`() {
+        val plainAss = buildString {
+            append("[Script Info]\r\nPlayResX: 1920\r\n")
+            append("[Events]\r\n")
+            append("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,上不😀Test\r\n")
+        }
+        val cases = listOf(
+            "utf16le" to (byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + plainAss.toByteArray(Charsets.UTF_16LE)),
+            "utf16be" to (byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + plainAss.toByteArray(Charsets.UTF_16BE)),
+        )
+        for ((name, encoded) in cases) {
+            // Use odd 7-byte read chunks to stress BOM probing, odd-byte carry, and surrogate pairs.
+            val upstream = RecordingDataSourceFactory(encoded, headers = emptyMap(), maxReadChunkSize = 7)
+            val factory = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = upstream,
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
+            )
+            val ds = factory.createDataSource()
+            ds.open(DataSpec(Uri.parse("https://example.test/subtitles/$name.ass")))
+            val resultUtf8 = ds.readAll().toString(Charsets.UTF_8)
+            ds.close()
+            factory.release()
+            assertEquals(plainAss, resultUtf8, "Failed UTF-8 transcoding for $name")
+        }
+    }
+
+    @Test
+    fun `release occurring during upstream open aborts load before reading body`() {
+        val payload = ByteArray(16_384) { 'R'.code.toByte() }
+        lateinit var factory: ReplayableSubtitleDataSourceFactory
+        val upstream = RecordingDataSourceFactory(
+            payload = payload,
+            headers = emptyMap(),
+            onOpen = { factory.release() },
+        )
+        factory = ReplayableSubtitleDataSourceFactory(
+            upstreamFactory = upstream,
+            maxBytes = 10L * 1024L * 1024L,
+            inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
+        )
+        var aborted = false
+        try {
+            factory.createDataSource().open(DataSpec(Uri.parse("https://example.test/subtitles/released-mid-open.ass")))
+        } catch (_: java.io.IOException) {
+            aborted = true
+        }
+        assertTrue(aborted, "Release during upstream.open() must abort immediately")
+        assertEquals(0L, upstream.bytesRead, "Aborted load must not read upstream response body")
+    }
+
     private fun passThroughStripper(
         sink: OutputStream,
         observer: LibassBridge.FontReceiver? = null,
@@ -786,6 +875,8 @@ private class RecordingDataSourceFactory(
     val payload: ByteArray,
     val headers: Map<String, List<String>> = mapOf("ETag" to listOf("\"subtitle\"")),
     val throwOnClose: Boolean = false,
+    val maxReadChunkSize: Int = Int.MAX_VALUE,
+    val onOpen: (() -> Unit)? = null,
 ) : DataSource.Factory {
     var openCount = 0
     var bytesRead = 0L
@@ -799,6 +890,7 @@ private class RecordingDataSourceFactory(
 
         override fun open(dataSpec: DataSpec): Long {
             openCount++
+            onOpen?.invoke()
             uri = dataSpec.uri
             position = dataSpec.position.toInt()
             limit = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
@@ -811,7 +903,7 @@ private class RecordingDataSourceFactory(
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (position >= limit) return C.RESULT_END_OF_INPUT
-            val count = minOf(length, limit - position)
+            val count = minOf(length, maxReadChunkSize, limit - position)
             payload.copyInto(buffer, offset, position, position + count)
             position += count
             bytesRead += count

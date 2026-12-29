@@ -83,6 +83,8 @@ class SidecarSubtitleMediaSource(
     private val trackFormat: Format? = null,
     /** Called when the sidecar's load starts over on purpose; see [NonGatingSidecarPeriod]. */
     private val onFreshLoad: () -> Unit = {},
+    /** Called when the player selects or deselects this sidecar track. */
+    private val onSelectionChanged: (Boolean) -> Unit = {},
     /** Called when the media source is prepared (including re-prepare after release). */
     private val onSourcePrepared: () -> Unit = {},
     /** Called when the media source is released so owned sidecar resources (e.g. spill files) are cleaned up. */
@@ -104,9 +106,11 @@ class SidecarSubtitleMediaSource(
         maxLookaheadUs,
         trackFormat,
         onFreshLoad,
+        onSelectionChanged,
     )
 
     override fun releasePeriod(mediaPeriod: MediaPeriod) {
+        onSelectionChanged(false)
         mediaSource.releasePeriod((mediaPeriod as NonGatingSidecarPeriod).delegate)
     }
 
@@ -114,6 +118,7 @@ class SidecarSubtitleMediaSource(
         try {
             super.releaseSourceInternal()
         } finally {
+            onSelectionChanged(false)
             onSourceReleased()
         }
     }
@@ -144,6 +149,7 @@ internal class NonGatingSidecarPeriod(
     private val maxLookaheadUs: Long = C.TIME_UNSET,
     announcedFormat: Format? = null,
     private val onFreshLoad: () -> Unit = {},
+    private val onSelectionChanged: (Boolean) -> Unit = {},
 ) : MediaPeriod, MediaPeriod.Callback {
 
     private var callback: MediaPeriod.Callback? = null
@@ -302,7 +308,10 @@ internal class NonGatingSidecarPeriod(
         val selecting = selections.any { it != null }
         // Enabling the text track again starts its load over on purpose.
         if (selecting && !selected) onFreshLoad()
-        selected = selecting
+        if (selecting != selected) {
+            selected = selecting
+            onSelectionChanged(selecting)
+        }
         if (announcedTrackGroups == null) {
             val result = delegate.selectTracks(selections, mayRetainStreamFlags, streams, streamResetFlags, positionUs)
             // Enabling the text track (a subtitle pick after start, or the first

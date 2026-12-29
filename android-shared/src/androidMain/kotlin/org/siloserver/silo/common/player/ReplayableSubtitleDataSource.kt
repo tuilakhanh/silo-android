@@ -35,7 +35,9 @@ import org.siloserver.silo.libass.LibassBridge
  *
  * Large ASS/SSA scripts (> 1 MiB stripped) and disk-cached ASS sidecars replay
  * directly from flash storage via [RandomAccessFile] so they never allocate
- * multi-megabyte contiguous arrays on the Java ART heap.
+ * multi-megabyte contiguous arrays on the Java ART heap. UTF-16LE/BE ASS
+ * sidecars are incrementally transcoded to UTF-8 before inline `[Fonts]`
+ * stripping so both the font extractor and native libass parse them cleanly.
  *
  * A factory instance belongs to one subtitle child source, so its cache cannot
  * leak between tracks, sessions, or media mounts. Calling [prepare] after
@@ -47,14 +49,22 @@ internal class ReplayableSubtitleDataSourceFactory(
     private val upstreamFactory: DataSource.Factory,
     private val maxBytes: Long = MAX_SUBTITLE_BYTES,
     private val unstrippedFallbackMaxBytes: Long = MAX_SUBTITLE_BYTES,
+    private val maxStrippedScriptBytes: Long = MAX_ASS_STRIPPED_SCRIPT_BYTES,
+    private val sidecarLoadScopeFactory: (() -> LibassBridge.SidecarLoadScope)? = null,
     private val inlineFontStripperFactory: ((OutputStream, LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)? = null,
     private val diskCache: AssSidecarDiskCache? = null,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)? = null,
     private val stableCacheIdentity: String? = null,
     private val onLoadingChanged: ((Boolean) -> Unit)? = null,
+    initiallySelected: Boolean = true,
 ) : DataSource.Factory {
     private val cacheLock = Any()
     private var activeCache = ReplayableSubtitleCache()
+
+    private val loadingLock = Any()
+    private var selected: Boolean = initiallySelected
+    private var activeLoadingCount: Int = 0
+    private var reportedLoading: Boolean = false
 
     override fun createDataSource(): DataSource {
         val boundCache = synchronized(cacheLock) { activeCache }
@@ -63,12 +73,57 @@ internal class ReplayableSubtitleDataSourceFactory(
             cache = boundCache,
             maxBytes = maxBytes,
             unstrippedFallbackMaxBytes = unstrippedFallbackMaxBytes,
+            maxStrippedScriptBytes = maxStrippedScriptBytes,
+            sidecarLoadScopeFactory = sidecarLoadScopeFactory,
             inlineFontStripperFactory = inlineFontStripperFactory,
             diskCache = diskCache,
             cachedFontReceiverFactory = cachedFontReceiverFactory,
             stableCacheIdentity = stableCacheIdentity,
-            onLoadingChanged = onLoadingChanged,
+            onLoadStarted = ::onLoadStarted,
+            onLoadEnded = ::onLoadEnded,
         )
+    }
+
+    /**
+     * Updates whether this sidecar track is currently selected by the player.
+     * Unselected sidecars never surface [onLoadingChanged], and deselecting a
+     * track clears any active loading indicator immediately.
+     */
+    fun setSelected(isSelected: Boolean) {
+        val transition = synchronized(loadingLock) {
+            selected = isSelected
+            recomputeLoadingTransitionLocked()
+        }
+        if (transition != null) {
+            onLoadingChanged?.invoke(transition)
+        }
+    }
+
+    private fun onLoadStarted() {
+        val transition = synchronized(loadingLock) {
+            activeLoadingCount++
+            recomputeLoadingTransitionLocked()
+        }
+        if (transition != null) {
+            onLoadingChanged?.invoke(transition)
+        }
+    }
+
+    private fun onLoadEnded() {
+        val transition = synchronized(loadingLock) {
+            activeLoadingCount = (activeLoadingCount - 1).coerceAtLeast(0)
+            recomputeLoadingTransitionLocked()
+        }
+        if (transition != null) {
+            onLoadingChanged?.invoke(transition)
+        }
+    }
+
+    private fun recomputeLoadingTransitionLocked(): Boolean? {
+        val desired = selected && activeLoadingCount > 0
+        if (desired == reportedLoading) return null
+        reportedLoading = desired
+        return desired
     }
 
     /**
@@ -90,6 +145,7 @@ internal class ReplayableSubtitleDataSourceFactory(
      * the file open and runs as soon as the last reader closes.
      */
     fun release() {
+        setSelected(false)
         val currentCache = synchronized(cacheLock) { activeCache }
         val removed = synchronized(currentCache) {
             currentCache.released = true
@@ -175,17 +231,24 @@ private class ReplayableSubtitleDataSource(
     private val cache: ReplayableSubtitleCache,
     private val maxBytes: Long,
     private val unstrippedFallbackMaxBytes: Long,
+    private val maxStrippedScriptBytes: Long,
+    private val sidecarLoadScopeFactory: (() -> LibassBridge.SidecarLoadScope)?,
     private val inlineFontStripperFactory: ((OutputStream, LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)?,
     private val diskCache: AssSidecarDiskCache?,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)?,
     private val stableCacheIdentity: String?,
-    private val onLoadingChanged: ((Boolean) -> Unit)?,
+    private val onLoadStarted: () -> Unit,
+    private val onLoadEnded: () -> Unit,
 ) : DataSource {
     private var replay: ReplayableSubtitleEntry? = null
     private var replayDiskFile: RandomAccessFile? = null
     private var replayPosition = 0L
     private var replayLimit = 0L
     private var upstreamOpen = false
+    private var loadingReported = false
+
+    private val isAssStrippingEnabled: Boolean
+        get() = sidecarLoadScopeFactory != null || inlineFontStripperFactory != null
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -198,64 +261,73 @@ private class ReplayableSubtitleDataSource(
             throw IOException("Subtitle data source factory was released")
         }
 
-        val existing = synchronized(cache) {
-            if (cache.released) null else cache.entry
-        }?.takeIf { it.requestedUri == dataSpec.uri }
-        if (existing != null) {
-            try {
-                return openReplay(existing, dataSpec)
-            } catch (missing: FileNotFoundException) {
-                if (cache.isReleased()) throw missing
-                // Disk cache file was purged between opens; drop stale entry and re-fetch.
-                synchronized(cache) {
-                    if (cache.entry === existing) {
-                        cache.entry = null
+        val trackLoading = isAssStrippingEnabled
+        if (trackLoading) {
+            beginLoadingIndicator()
+        }
+        try {
+            val existing = synchronized(cache) {
+                if (cache.released) null else cache.entry
+            }?.takeIf { it.requestedUri == dataSpec.uri }
+            if (existing != null) {
+                try {
+                    return openReplay(existing, dataSpec)
+                } catch (missing: FileNotFoundException) {
+                    if (cache.isReleased()) throw missing
+                    // Disk cache file was purged between opens; drop stale entry and re-fetch.
+                    synchronized(cache) {
+                        if (cache.entry === existing) {
+                            cache.entry = null
+                        }
                     }
+                    existing.payload.releaseOwnedResources()
                 }
-                existing.payload.releaseOwnedResources()
             }
-        }
 
-        if (!dataSpec.isWholeResourceFromStart()) {
-            // When inline font stripping is active, byte offsets in dataSpec refer
-            // to the stripped script, NOT the raw upstream resource. Re-fetch from
-            // byte 0 and strip before serving the requested range.
-            if (inlineFontStripperFactory == null) {
-                val length = upstream.open(dataSpec)
-                upstreamOpen = true
-                return length
+            if (!dataSpec.isWholeResourceFromStart()) {
+                // When inline font stripping is active, byte offsets in dataSpec refer
+                // to the stripped script, NOT the raw upstream resource. Re-fetch from
+                // byte 0 and strip before serving the requested range.
+                if (!isAssStrippingEnabled) {
+                    val length = upstream.open(dataSpec)
+                    upstreamOpen = true
+                    return length
+                }
             }
-        }
 
-        val fetchSpec = if (dataSpec.isWholeResourceFromStart()) {
-            dataSpec
-        } else {
-            dataSpec.buildUpon()
-                .setPosition(0L)
-                .setLength(C.LENGTH_UNSET.toLong())
-                .build()
-        }
-
-        var attempt = 0
-        while (true) {
-            if (cache.isReleased()) {
-                throw IOException("Subtitle data source factory was released")
+            val fetchSpec = if (dataSpec.isWholeResourceFromStart()) {
+                dataSpec
+            } else {
+                dataSpec.buildUpon()
+                    .setPosition(0L)
+                    .setLength(C.LENGTH_UNSET.toLong())
+                    .build()
             }
-            val published = fetchAndPublish(dataSpec, fetchSpec)
-            try {
-                return openReplay(published, dataSpec)
-            } catch (missing: FileNotFoundException) {
-                if (cache.isReleased()) throw missing
-                // Disk cache entry was evicted concurrently between tryLoad/commit
-                // and RandomAccessFile open; drop it and re-fetch once.
-                synchronized(cache) {
-                    if (cache.entry === published) {
-                        cache.entry = null
+
+            var attempt = 0
+            while (true) {
+                if (cache.isReleased()) {
+                    throw IOException("Subtitle data source factory was released")
+                }
+                val published = fetchAndPublish(dataSpec, fetchSpec)
+                try {
+                    return openReplay(published, dataSpec)
+                } catch (missing: FileNotFoundException) {
+                    if (cache.isReleased()) throw missing
+                    // Disk cache entry was evicted concurrently between tryLoad/commit
+                    // and RandomAccessFile open; drop it and re-fetch once.
+                    synchronized(cache) {
+                        if (cache.entry === published) {
+                            cache.entry = null
+                        }
                     }
+                    published.payload.releaseOwnedResources()
+                    if (attempt++ >= 1) throw missing
                 }
-                published.payload.releaseOwnedResources()
-                if (attempt++ >= 1) throw missing
             }
+        } catch (error: Throwable) {
+            endLoadingIndicator()
+            throw error
         }
     }
 
@@ -266,8 +338,12 @@ private class ReplayableSubtitleDataSource(
         if (cache.isReleased()) {
             throw IOException("Subtitle data source factory was released")
         }
-        val notifyLoading = onLoadingChanged != null && inlineFontStripperFactory != null
-        if (notifyLoading) onLoadingChanged?.invoke(true)
+        // Capture handler + media generation BEFORE opening upstream so a slow
+        // HTTP response from a retired item can never inject fonts into a new item.
+        val loadScope = sidecarLoadScopeFactory?.invoke()
+        if (loadScope != null && !loadScope.isActive()) {
+            throw IOException("ASS sidecar load aborted: media generation already retired")
+        }
         var ownedPayload: ReplayPayload? = null
         try {
             val startNs = System.nanoTime()
@@ -276,6 +352,7 @@ private class ReplayableSubtitleDataSource(
             val resolvedUri = upstream.uri ?: fetchSpec.uri
             val responseHeaders = upstream.responseHeaders
             try {
+                checkStillActive(loadScope)
                 if (declaredLength >= 0L) {
                     checkedLimitedByteCount(
                         currentBytes = 0L,
@@ -284,13 +361,18 @@ private class ReplayableSubtitleDataSource(
                         limitName = "subtitle",
                     )
                 }
-                val cacheResult = if (diskCache != null && cachedFontReceiverFactory != null) {
+                val fontReceiver = when {
+                    loadScope != null -> loadScope.inlineFontReceiver()
+                    cachedFontReceiverFactory != null -> cachedFontReceiverFactory.invoke()
+                    else -> null
+                }
+                val cacheResult = if (diskCache != null && fontReceiver != null) {
                     diskCache.tryLoad(
                         uri = resolvedUri,
                         responseHeaders = responseHeaders,
                         declaredLength = declaredLength,
                         stableIdentity = stableCacheIdentity,
-                        fontReceiver = cachedFontReceiverFactory.invoke(),
+                        fontReceiver = fontReceiver,
                     )
                 } else {
                     AssSidecarDiskCache.LoadResult.Miss
@@ -314,14 +396,14 @@ private class ReplayableSubtitleDataSource(
                         throw IOException("ASS sidecar load aborted due to media generation change")
                     }
                     is AssSidecarDiskCache.LoadResult.Miss -> {
-                        loadFromUpstream(resolvedUri, responseHeaders, declaredLength, startNs)
+                        loadFromUpstream(resolvedUri, responseHeaders, declaredLength, startNs, loadScope)
                     }
                 }
             } finally {
                 upstreamOpen = false
                 upstream.close()
             }
-            val payload = ownedPayload!!
+            val payload = ownedPayload
             val entry = ReplayableSubtitleEntry(
                 requestedUri = originalSpec.uri,
                 resolvedUri = resolvedUri,
@@ -331,7 +413,7 @@ private class ReplayableSubtitleDataSource(
             var discardedPayload: ReplayPayload? = null
             var sourceAlreadyReleased = false
             val published = synchronized(cache) {
-                if (cache.released) {
+                if (cache.released || (loadScope != null && !loadScope.isActive())) {
                     sourceAlreadyReleased = true
                     entry
                 } else {
@@ -357,8 +439,16 @@ private class ReplayableSubtitleDataSource(
         } catch (error: Throwable) {
             ownedPayload?.releaseOwnedResources()
             throw error
-        } finally {
-            if (notifyLoading) onLoadingChanged?.invoke(false)
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun checkStillActive(loadScope: LibassBridge.SidecarLoadScope?) {
+        if (cache.isReleased()) {
+            throw IOException("Subtitle data source factory was released during load")
+        }
+        if (loadScope != null && !loadScope.isActive()) {
+            throw IOException("ASS sidecar load aborted due to media generation change")
         }
     }
 
@@ -399,23 +489,39 @@ private class ReplayableSubtitleDataSource(
         replay?.responseHeaders ?: upstream.responseHeaders
 
     override fun close() {
-        if (upstreamOpen) {
-            upstreamOpen = false
-            upstream.close()
-        }
-        val raf = replayDiskFile
-        replayDiskFile = null
-        if (raf != null) {
-            try {
-                raf.close()
-            } catch (_: IOException) {
+        try {
+            if (upstreamOpen) {
+                upstreamOpen = false
+                upstream.close()
             }
+        } finally {
+            val raf = replayDiskFile
+            replayDiskFile = null
+            if (raf != null) {
+                try {
+                    raf.close()
+                } catch (_: IOException) {
+                }
+            }
+            val activeEntry = replay
+            replay = null
+            replayPosition = 0L
+            replayLimit = 0L
+            activeEntry?.payload?.releaseReader()
+            endLoadingIndicator()
         }
-        val activeEntry = replay
-        replay = null
-        replayPosition = 0L
-        replayLimit = 0L
-        activeEntry?.payload?.releaseReader()
+    }
+
+    private fun beginLoadingIndicator() {
+        if (loadingReported) return
+        loadingReported = true
+        onLoadStarted()
+    }
+
+    private fun endLoadingIndicator() {
+        if (!loadingReported) return
+        loadingReported = false
+        onLoadEnded()
     }
 
     private fun openReplay(entry: ReplayableSubtitleEntry, dataSpec: DataSpec): Long {
@@ -467,8 +573,9 @@ private class ReplayableSubtitleDataSource(
         responseHeaders: Map<String, List<String>>,
         declaredLength: Long,
         startNs: Long,
+        loadScope: LibassBridge.SidecarLoadScope?,
     ): ReplayPayload {
-        if (inlineFontStripperFactory == null) {
+        if (!isAssStrippingEnabled) {
             return ReplayPayload.InMemory(readPlainUpstreamBytes())
         }
 
@@ -497,7 +604,15 @@ private class ReplayableSubtitleDataSource(
                 newSpillingSink().also { spillingSink = it }
             }
 
-            val stripper = inlineFontStripperFactory.invoke(scriptOut, observer)
+            val stripper = when {
+                loadScope != null -> loadScope.newInlineFontStripper(
+                    maxStrippedScriptBytes,
+                    scriptOut,
+                    observer,
+                )
+                inlineFontStripperFactory != null -> inlineFontStripperFactory.invoke(scriptOut, observer)
+                else -> null
+            }
             val effectiveMaxBytes = if (stripper != null) {
                 maxBytes
             } else {
@@ -525,7 +640,22 @@ private class ReplayableSubtitleDataSource(
             val activeOut = scriptOut
             val buffer = ByteArray(ASS_SUBTITLE_READ_BUFFER_SIZE)
             var totalWire = 0L
+            var totalFallbackOutput = 0L
+            val transcoder = Utf16ToUtf8Transcoder { utf8Bytes, utf8Off, utf8Len ->
+                if (stripper != null) {
+                    stripper.feed(utf8Bytes, utf8Off, utf8Len)
+                } else {
+                    totalFallbackOutput = checkedLimitedByteCount(
+                        currentBytes = totalFallbackOutput,
+                        additionalBytes = utf8Len.toLong(),
+                        maxBytes = effectiveMaxBytes,
+                        limitName = "subtitle",
+                    )
+                    activeOut.write(utf8Bytes, utf8Off, utf8Len)
+                }
+            }
             while (true) {
+                checkStillActive(loadScope)
                 val read = upstream.read(buffer, 0, buffer.size)
                 if (read == C.RESULT_END_OF_INPUT) break
                 if (read > 0) {
@@ -535,13 +665,11 @@ private class ReplayableSubtitleDataSource(
                         maxBytes = effectiveMaxBytes,
                         limitName = "subtitle",
                     )
-                    if (stripper != null) {
-                        stripper.feed(buffer, 0, read)
-                    } else {
-                        activeOut.write(buffer, 0, read)
-                    }
+                    transcoder.feed(buffer, 0, read)
                 }
             }
+            checkStillActive(loadScope)
+            transcoder.finish()
 
             val stripResult = if (stripper != null) {
                 stripper.finishToSink()
@@ -549,7 +677,7 @@ private class ReplayableSubtitleDataSource(
                 activeOut.flush()
                 null
             }
-            val strippedBytes = stripResult?.strippedBytes ?: totalWire
+            val strippedBytes = stripResult?.strippedBytes ?: totalFallbackOutput
             activeOut.close()
             scriptOut = null
 
@@ -632,6 +760,9 @@ private class ReplayableSubtitleDataSource(
         val buffer = ByteArray(DEFAULT_SUBTITLE_READ_BUFFER_SIZE)
         var total = 0L
         while (true) {
+            if (cache.isReleased()) {
+                throw IOException("Subtitle data source factory was released during load")
+            }
             val read = upstream.read(buffer, 0, buffer.size)
             if (read == C.RESULT_END_OF_INPUT) break
             if (read > 0) {
@@ -653,6 +784,169 @@ private class ReplayableSubtitleDataSource(
             stream.close()
         } catch (_: IOException) {
         }
+    }
+}
+
+/**
+ * Detects a UTF-16LE (`FF FE`) or UTF-16BE (`FE FF`) BOM on the first two bytes
+ * of an ASS stream and incrementally transcodes it to UTF-8 so both byte-oriented
+ * `[Fonts]` stripping and native libass (`ass_process_data`, which stops at NUL
+ * bytes) process the script cleanly. Non-UTF-16 streams pass through untouched
+ * with zero copies.
+ */
+private class Utf16ToUtf8Transcoder(
+    private val emit: (ByteArray, Int, Int) -> Unit,
+) {
+    private var mode = MODE_PROBING
+    private val probe = ByteArray(2)
+    private var probeLen = 0
+    private var hasPendingByte = false
+    private var pendingByte = 0
+    private var pendingHighSurrogate = -1
+    private var outBuf = ByteArray(0)
+
+    @Throws(IOException::class)
+    fun feed(data: ByteArray, offset: Int, length: Int) {
+        if (length <= 0) return
+        var pos = offset
+        var remaining = length
+        if (mode == MODE_PROBING) {
+            val take = minOf(2 - probeLen, remaining)
+            data.copyInto(probe, destinationOffset = probeLen, startIndex = pos, endIndex = pos + take)
+            probeLen += take
+            pos += take
+            remaining -= take
+            if (probeLen < 2) return
+            val b0 = probe[0].toInt() and 0xFF
+            val b1 = probe[1].toInt() and 0xFF
+            mode = when {
+                b0 == 0xFF && b1 == 0xFE -> MODE_UTF16_LE
+                b0 == 0xFE && b1 == 0xFF -> MODE_UTF16_BE
+                else -> MODE_PASSTHROUGH
+            }
+            if (mode == MODE_PASSTHROUGH) {
+                emit(probe, 0, 2)
+                if (remaining > 0) emit(data, pos, remaining)
+                return
+            }
+            if (remaining <= 0) return
+        }
+        if (mode == MODE_PASSTHROUGH) {
+            emit(data, pos, remaining)
+            return
+        }
+        transcodeChunk(data, pos, remaining)
+    }
+
+    @Throws(IOException::class)
+    fun finish() {
+        when (mode) {
+            MODE_PROBING -> {
+                if (probeLen > 0) emit(probe, 0, probeLen)
+            }
+            MODE_UTF16_LE, MODE_UTF16_BE -> {
+                val needed = (if (pendingHighSurrogate >= 0) 3 else 0) + (if (hasPendingByte) 3 else 0)
+                if (needed > 0) {
+                    if (outBuf.size < needed) outBuf = ByteArray(needed)
+                    var outLen = 0
+                    if (pendingHighSurrogate >= 0) {
+                        outLen = writeUtf8(0xFFFD, outBuf, outLen)
+                        pendingHighSurrogate = -1
+                    }
+                    if (hasPendingByte) {
+                        outLen = writeUtf8(0xFFFD, outBuf, outLen)
+                        hasPendingByte = false
+                    }
+                    emit(outBuf, 0, outLen)
+                }
+            }
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun transcodeChunk(data: ByteArray, offset: Int, length: Int) {
+        val totalBytes = length + if (hasPendingByte) 1 else 0
+        val maxUtf8Bytes = ((totalBytes / 2) + 2) * 4
+        if (outBuf.size < maxUtf8Bytes) {
+            outBuf = ByteArray(maxUtf8Bytes)
+        }
+        val le = mode == MODE_UTF16_LE
+        var pos = offset
+        val end = offset + length
+        var outLen = 0
+
+        if (hasPendingByte && pos < end) {
+            val b0 = pendingByte
+            val b1 = data[pos++].toInt() and 0xFF
+            hasPendingByte = false
+            val unit = if (le) (b0 or (b1 shl 8)) else ((b0 shl 8) or b1)
+            outLen = appendUtf16Unit(unit, outBuf, outLen)
+        }
+        while (pos + 1 < end) {
+            val b0 = data[pos++].toInt() and 0xFF
+            val b1 = data[pos++].toInt() and 0xFF
+            val unit = if (le) (b0 or (b1 shl 8)) else ((b0 shl 8) or b1)
+            outLen = appendUtf16Unit(unit, outBuf, outLen)
+        }
+        if (pos < end) {
+            pendingByte = data[pos].toInt() and 0xFF
+            hasPendingByte = true
+        }
+        if (outLen > 0) {
+            emit(outBuf, 0, outLen)
+        }
+    }
+
+    private fun appendUtf16Unit(unit: Int, dst: ByteArray, outLenInitial: Int): Int {
+        var outLen = outLenInitial
+        if (pendingHighSurrogate >= 0) {
+            if (unit in 0xDC00..0xDFFF) {
+                val cp = 0x10000 + (((pendingHighSurrogate - 0xD800) shl 10) or (unit - 0xDC00))
+                pendingHighSurrogate = -1
+                return writeUtf8(cp, dst, outLen)
+            } else {
+                outLen = writeUtf8(0xFFFD, dst, outLen)
+                pendingHighSurrogate = -1
+            }
+        }
+        if (unit in 0xD800..0xDBFF) {
+            pendingHighSurrogate = unit
+            return outLen
+        }
+        val cp = if (unit in 0xDC00..0xDFFF) 0xFFFD else unit
+        return writeUtf8(cp, dst, outLen)
+    }
+
+    private fun writeUtf8(cp: Int, dst: ByteArray, offset: Int): Int {
+        var i = offset
+        when {
+            cp <= 0x7F -> {
+                dst[i++] = cp.toByte()
+            }
+            cp <= 0x7FF -> {
+                dst[i++] = (0xC0 or (cp ushr 6)).toByte()
+                dst[i++] = (0x80 or (cp and 0x3F)).toByte()
+            }
+            cp <= 0xFFFF -> {
+                dst[i++] = (0xE0 or (cp ushr 12)).toByte()
+                dst[i++] = (0x80 or ((cp ushr 6) and 0x3F)).toByte()
+                dst[i++] = (0x80 or (cp and 0x3F)).toByte()
+            }
+            else -> {
+                dst[i++] = (0xF0 or (cp ushr 18)).toByte()
+                dst[i++] = (0x80 or ((cp ushr 12) and 0x3F)).toByte()
+                dst[i++] = (0x80 or ((cp ushr 6) and 0x3F)).toByte()
+                dst[i++] = (0x80 or (cp and 0x3F)).toByte()
+            }
+        }
+        return i
+    }
+
+    private companion object {
+        const val MODE_PROBING = 0
+        const val MODE_PASSTHROUGH = 1
+        const val MODE_UTF16_LE = 2
+        const val MODE_UTF16_BE = 3
     }
 }
 
