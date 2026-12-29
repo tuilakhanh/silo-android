@@ -270,6 +270,7 @@ class SiloPlayerFactory(
             AssOverlayRenderConfig.Tier.HIGH -> AssSidecarDiskCache.HIGH_RAM_MAX_CACHE_BYTES
             null -> AssSidecarDiskCache.MID_RAM_MAX_CACHE_BYTES
         },
+        maxSingleFontBytes = libassBridge.renderConfig.maxSingleFontBytes().toLong(),
     )
 
     private val activeAssSidecarLoads = MutableStateFlow(0)

@@ -51,6 +51,7 @@ internal class AssSidecarDiskCache(
     private val minFreeStorageBytes: Long = DEFAULT_MIN_FREE_STORAGE_BYTES,
     private val maxTotalSpillBytes: Long = DEFAULT_MAX_TOTAL_SPILL_BYTES,
     private val minSpillFreeStorageBytes: Long = minOf(minFreeStorageBytes, DEFAULT_MIN_SPILL_FREE_STORAGE_BYTES),
+    private val maxSingleFontBytes: Long = DEFAULT_MAX_CACHED_FONT_BYTES,
     private val usableSpaceProvider: (File) -> Long? = { dir ->
         val probe = generateSequence(dir) { it.parentFile }.firstOrNull { it.exists() }
         probe?.usableSpace
@@ -236,7 +237,7 @@ internal class AssSidecarDiskCache(
                 return null
             }
             val fileName = line.substring(0, firstTab)
-            if (fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) {
+            if (!FONT_FILE_NAME_REGEX.matches(fileName)) {
                 return null
             }
             val expectedFontBytes = line.substring(firstTab + 1, secondTab).toLongOrNull()
@@ -247,6 +248,7 @@ internal class AssSidecarDiskCache(
             val fontFile = File(entryDir, fileName)
             if (expectedFontBytes == null ||
                 expectedFontBytes <= 0L ||
+                expectedFontBytes > maxSingleFontBytes ||
                 expectedFontBytes > Int.MAX_VALUE.toLong() ||
                 !fontFile.isFile ||
                 fontFile.length() != expectedFontBytes
@@ -515,7 +517,10 @@ internal class AssSidecarDiskCache(
      * runs.
      */
     @Throws(IOException::class)
-    fun createSpillFile(initialReservedBytes: Long = 0L): SpillReservation {
+    fun createSpillFile(
+        initialReservedBytes: Long = 0L,
+        alreadyAllocatedOnDisk: Boolean = false,
+    ): SpillReservation {
         runStartupMaintenanceIfNeeded()
         val spillDir = File(cacheRoot, SPILL_DIR_NAME)
         if (!spillDir.exists() && !spillDir.mkdirs()) {
@@ -531,7 +536,7 @@ internal class AssSidecarDiskCache(
             checkSpillBudgetLocked(
                 inactiveSpillBytes = inactiveSpillBytes,
                 additionalBytes = needed,
-                checkFreeSpace = true,
+                checkFreeSpace = !alreadyAllocatedOnDisk,
             )
             created = File.createTempFile("spill-", ".ass", spillDir)
             canonical = canonicalOrSelf(created)
@@ -694,10 +699,15 @@ internal class AssSidecarDiskCache(
                 releaseStagingReservation()
                 CommitResult.SmallInMemory(bytes)
             } else {
-                // Release staging's spill reservation right before acquiring the
-                // final spill file reservation so the same bytes are not counted twice.
+                // Release staging's spill reservation right before adopting the
+                // already-written staged script as a spill file so its bytes are
+                // neither double-counted against maxTotalSpillBytes nor subtracted
+                // a second time from usableSpace on a same-filesystem rename.
                 releaseStagingReservation()
-                val reservation = createSpillFile(initialReservedBytes = strippedScriptBytes)
+                val reservation = createSpillFile(
+                    initialReservedBytes = strippedScriptBytes,
+                    alreadyAllocatedOnDisk = true,
+                )
                 try {
                     if (!stagedScriptFile.renameTo(reservation.file)) {
                         stagedScriptFile.copyTo(reservation.file, overwrite = true)
@@ -862,6 +872,8 @@ internal class AssSidecarDiskCache(
         internal const val MAX_CACHED_FONT_COUNT = 256
         internal const val MAX_CACHED_FONT_NAME_LENGTH = 512
         internal const val MAX_MANIFEST_BYTES = 256L * 1024L
+        internal const val DEFAULT_MAX_CACHED_FONT_BYTES = 64L * 1024L * 1024L
+        private val FONT_FILE_NAME_REGEX = Regex("^font_\\d+\\.bin$")
 
         private val CACHE_LOCK = Any()
         private val activeSpillReservedBytes = HashMap<File, Long>()

@@ -839,6 +839,59 @@ class ReplayableSubtitleDataSourceTest {
         assertEquals(0L, upstream.bytesRead, "Aborted load must not read upstream response body")
     }
 
+    @Test
+    fun `fallbackFromStaging adopts staged script without double-counting free space and rejects oversized cached fonts`() {
+        val cacheRoot = Files.createTempDirectory("silo-ass-staging-adopt-test").toFile()
+        try {
+            // Start with plenty of free space so beginWrite succeeds, then simulate free space
+            // sitting just 1 MiB above the 64 MiB spill floor when a 2 MiB script finishes staging
+            // and falls back to TempOnDisk (allFontsComplete = false).
+            var freeSpaceBytes = 10L * 1024L * 1024L * 1024L
+            val cache = AssSidecarDiskCache(
+                cacheRoot = cacheRoot,
+                maxCacheBytes = 64L * 1024L * 1024L,
+                minCacheableWireBytes = 1024L,
+                minFreeStorageBytes = 512L * 1024L * 1024L,
+                minSpillFreeStorageBytes = 64L * 1024L * 1024L,
+                maxSingleFontBytes = 16L,
+                usableSpaceProvider = { freeSpaceBytes },
+            )
+            val uri = Uri.parse("https://example.test/subtitles/adopt.ass")
+            val headers = mapOf("ETag" to listOf("\"adopt-v1\""))
+            val scriptBytes = ByteArray(2 * 1024 * 1024) { 'A'.code.toByte() }
+
+            val writer = assertNotNull(cache.beginWrite(uri, headers, 4L * 1024L * 1024L))
+            writer.openScriptOutputStream().use { it.write(scriptBytes) }
+            // Free space is now 65 MiB (already reflecting the 2 MiB staged file on disk).
+            freeSpaceBytes = 65L * 1024L * 1024L
+            val fallback = writer.finish(
+                strippedScriptBytes = scriptBytes.size.toLong(),
+                totalWireBytes = 4L * 1024L * 1024L,
+                smallInMemoryMaxBytes = 1024L * 1024L,
+                allFontsComplete = false,
+            )
+            assertTrue(fallback is AssSidecarDiskCache.CommitResult.TempOnDisk)
+            assertEquals(scriptBytes.size.toLong(), fallback.length)
+            fallback.reservation.release()
+
+            // Oversized cached font (> maxSingleFontBytes = 16) is rejected on tryLoad.
+            freeSpaceBytes = 10L * 1024L * 1024L * 1024L
+            val fontUri = Uri.parse("https://example.test/subtitles/bigfont.ass")
+            val w2 = assertNotNull(cache.beginWrite(fontUri, headers, 4096L))
+            w2.openScriptOutputStream().use { it.write("[Events]\n".encodeToByteArray()) }
+            assertTrue(w2.onFontDecoded("Huge.ttf", ByteArray(32) { 1 }))
+            val committed = w2.finish(9L, 4096L, 1024L) as AssSidecarDiskCache.CommitResult.CachedOnDisk
+            committed.onReleaseReader()
+            assertEquals(
+                AssSidecarDiskCache.LoadResult.Miss,
+                cache.tryLoad(fontUri, headers, 4096L) { _, _ -> true },
+            )
+            assertTrue(!committed.file.exists(), "Oversized font entry should be purged on load")
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
+    }
+
     private fun passThroughStripper(
         sink: OutputStream,
         observer: LibassBridge.FontReceiver? = null,
