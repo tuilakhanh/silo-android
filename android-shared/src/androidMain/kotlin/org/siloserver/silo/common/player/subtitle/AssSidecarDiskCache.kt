@@ -305,6 +305,12 @@ internal class AssSidecarDiskCache(
         }
         synchronized(CACHE_LOCK) {
             pruneInactiveSpillFilesLocked(spillDir)
+            val existingSpillBytes = directorySize(spillDir)
+            if (existingSpillBytes >= MAX_TOTAL_SPILL_BYTES) {
+                throw IOException(
+                    "ASS spill storage cap reached ($existingSpillBytes / $MAX_TOTAL_SPILL_BYTES bytes)",
+                )
+            }
             val created = File.createTempFile("spill-", ".ass", spillDir)
             activeSpillFiles.add(created.canonicalFile)
             return created
@@ -318,6 +324,8 @@ internal class AssSidecarDiskCache(
             deleteQuietly(file)
         }
     }
+
+    internal fun activeSpillCount(): Int = synchronized(CACHE_LOCK) { activeSpillFiles.size }
 
     private fun fallbackFromStaging(
         stagedScriptFile: File,
@@ -481,6 +489,7 @@ internal class AssSidecarDiskCache(
         private const val ORPHAN_TMP_AGE_MS = 10L * 60L * 1000L // 10 minutes
         private const val ORPHAN_SPILL_AGE_MS = 2L * 60L * 60L * 1000L // 2 hours
         private const val MAX_RETAINED_INACTIVE_SPILL_FILES = 2
+        private const val MAX_TOTAL_SPILL_BYTES = 256L * 1024L * 1024L // 256 MiB total active spill ceiling
 
         private val CACHE_LOCK = Any()
         private val activeSpillFiles = HashSet<File>()

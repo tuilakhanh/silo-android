@@ -1177,7 +1177,7 @@ class SiloPlayerFactory(
                     )
                 }
             }
-            val fileDataSourceFactory = if (configuration.mimeType in replayableTextSubtitleMimeTypes) {
+            val replayableFactory = if (configuration.mimeType in replayableTextSubtitleMimeTypes) {
                 if (configuration.mimeType == MimeTypes.TEXT_SSA) {
                     ReplayableSubtitleDataSourceFactory(
                         upstreamFactory = dataSourceFactory,
@@ -1197,8 +1197,9 @@ class SiloPlayerFactory(
                     ReplayableSubtitleDataSourceFactory(dataSourceFactory, maxBytes = MAX_SUBTITLE_BYTES)
                 }
             } else {
-                dataSourceFactory
+                null
             }
+            val fileDataSourceFactory: DataSource.Factory = replayableFactory ?: dataSourceFactory
             val subtitleDataSourceFactory = if (fontBundle != null && configuration.mimeType == MimeTypes.TEXT_SSA) {
                 subtitleFonts.withFonts(fileDataSourceFactory, android.net.Uri.parse(fontBundle))
             } else {
@@ -1235,6 +1236,7 @@ class SiloPlayerFactory(
                     .setCodecs(configuration.mimeType)
                     .build(),
                 onFreshLoad = retryPolicy::startFresh,
+                onSourceReleased = { replayableFactory?.release() },
             )
         }
     }

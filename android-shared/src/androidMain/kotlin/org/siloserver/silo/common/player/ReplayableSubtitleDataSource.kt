@@ -60,10 +60,30 @@ internal class ReplayableSubtitleDataSourceFactory(
         cachedFontReceiverFactory = cachedFontReceiverFactory,
         stableCacheIdentity = stableCacheIdentity,
     )
+
+    /**
+     * Releases any cached spill file owned by this sidecar source once
+     * Media3 tears down the [androidx.media3.exoplayer.source.MediaSource].
+     * Deletion is deferred while any active [DataSource] reader still holds
+     * the file open and runs as soon as the last reader closes.
+     */
+    fun release() {
+        val removed = synchronized(cache) {
+            cache.released = true
+            val previous = cache.entry
+            cache.entry = null
+            previous
+        }
+        removed?.payload?.releaseOwnedResources()
+    }
 }
 
 private sealed interface ReplayPayload {
     val length: Long
+
+    fun acquireReader(): Boolean = true
+
+    fun releaseReader() = Unit
 
     fun releaseOwnedResources() = Unit
 
@@ -76,8 +96,37 @@ private sealed interface ReplayPayload {
         override val length: Long,
         private val onRelease: (() -> Unit)? = null,
     ) : ReplayPayload {
+        private val stateLock = Any()
+        private var activeReaders = 0
+        private var disposed = false
+        private var releasedCallbackInvoked = false
+
+        override fun acquireReader(): Boolean = synchronized(stateLock) {
+            if (disposed) return false
+            activeReaders++
+            true
+        }
+
+        override fun releaseReader() {
+            val callback = synchronized(stateLock) {
+                if (activeReaders > 0) activeReaders--
+                takeReleaseCallbackIfReadyLocked()
+            }
+            callback?.invoke()
+        }
+
         override fun releaseOwnedResources() {
-            onRelease?.invoke()
+            val callback = synchronized(stateLock) {
+                disposed = true
+                takeReleaseCallbackIfReadyLocked()
+            }
+            callback?.invoke()
+        }
+
+        private fun takeReleaseCallbackIfReadyLocked(): (() -> Unit)? {
+            if (!disposed || activeReaders > 0 || releasedCallbackInvoked) return null
+            releasedCallbackInvoked = true
+            return onRelease
         }
     }
 }
@@ -91,6 +140,7 @@ private data class ReplayableSubtitleEntry(
 
 private class ReplayableSubtitleCache {
     var entry: ReplayableSubtitleEntry? = null
+    var released: Boolean = false
 }
 
 @OptIn(UnstableApi::class)
@@ -133,15 +183,52 @@ private class ReplayableSubtitleDataSource(
         }
 
         if (!dataSpec.isWholeResourceFromStart()) {
-            val length = upstream.open(dataSpec)
-            upstreamOpen = true
-            return length
+            // When inline font stripping is active, byte offsets in dataSpec refer
+            // to the stripped script, NOT the raw upstream resource. Re-fetch from
+            // byte 0 and strip before serving the requested range.
+            if (inlineFontStripperFactory == null) {
+                val length = upstream.open(dataSpec)
+                upstreamOpen = true
+                return length
+            }
         }
 
+        val fetchSpec = if (dataSpec.isWholeResourceFromStart()) {
+            dataSpec
+        } else {
+            dataSpec.buildUpon()
+                .setPosition(0L)
+                .setLength(C.LENGTH_UNSET.toLong())
+                .build()
+        }
+
+        var attempt = 0
+        while (true) {
+            val published = fetchAndPublish(dataSpec, fetchSpec)
+            try {
+                return openReplay(published, dataSpec)
+            } catch (missing: FileNotFoundException) {
+                // Disk cache entry was evicted concurrently between tryLoad/commit
+                // and RandomAccessFile open; drop it and re-fetch once.
+                synchronized(cache) {
+                    if (cache.entry === published) {
+                        cache.entry = null
+                    }
+                }
+                published.payload.releaseOwnedResources()
+                if (attempt++ >= 1) throw missing
+            }
+        }
+    }
+
+    private fun fetchAndPublish(
+        originalSpec: DataSpec,
+        fetchSpec: DataSpec,
+    ): ReplayableSubtitleEntry {
         val startNs = System.nanoTime()
-        val declaredLength = upstream.open(dataSpec)
+        val declaredLength = upstream.open(fetchSpec)
         upstreamOpen = true
-        val resolvedUri = upstream.uri ?: dataSpec.uri
+        val resolvedUri = upstream.uri ?: fetchSpec.uri
         val responseHeaders = upstream.responseHeaders
         val payload = try {
             if (declaredLength >= 0L) {
@@ -157,8 +244,8 @@ private class ReplayableSubtitleDataSource(
                     uri = resolvedUri,
                     responseHeaders = responseHeaders,
                     declaredLength = declaredLength,
-                    fontReceiver = cachedFontReceiverFactory.invoke(),
                     stableIdentity = stableCacheIdentity,
+                    fontReceiver = cachedFontReceiverFactory.invoke(),
                 )
             } else {
                 null
@@ -180,25 +267,35 @@ private class ReplayableSubtitleDataSource(
             upstreamOpen = false
         }
         val entry = ReplayableSubtitleEntry(
-            requestedUri = dataSpec.uri,
+            requestedUri = originalSpec.uri,
             resolvedUri = resolvedUri,
             responseHeaders = responseHeaders,
             payload = payload,
         )
         var discardedPayload: ReplayPayload? = null
+        var sourceAlreadyReleased = false
         val published = synchronized(cache) {
-            val current = cache.entry
-            if (current != null && current.requestedUri == dataSpec.uri) {
-                discardedPayload = entry.payload
-                current
-            } else {
-                discardedPayload = current?.payload
-                cache.entry = entry
+            if (cache.released) {
+                sourceAlreadyReleased = true
                 entry
+            } else {
+                val current = cache.entry
+                if (current != null && current.requestedUri == originalSpec.uri) {
+                    discardedPayload = entry.payload
+                    current
+                } else {
+                    discardedPayload = current?.payload
+                    cache.entry = entry
+                    entry
+                }
             }
         }
         discardedPayload?.releaseOwnedResources()
-        return openReplay(published, dataSpec)
+        if (sourceAlreadyReleased) {
+            entry.payload.releaseOwnedResources()
+            throw IOException("Subtitle data source factory was released during load")
+        }
+        return published
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
@@ -244,45 +341,55 @@ private class ReplayableSubtitleDataSource(
             } catch (_: IOException) {
             }
         }
+        val activeEntry = replay
         replay = null
         replayPosition = 0L
         replayLimit = 0L
+        activeEntry?.payload?.releaseReader()
     }
 
     private fun openReplay(entry: ReplayableSubtitleEntry, dataSpec: DataSpec): Long {
-        val totalLength = entry.payload.length
-        val position = dataSpec.position
-        if (position < 0L || position > totalLength) {
-            throw IOException(
-                "Subtitle replay position $position is outside $totalLength bytes",
-            )
+        if (!entry.payload.acquireReader()) {
+            throw FileNotFoundException("Subtitle replay payload was already disposed")
         }
-        val requestedLength = dataSpec.length
-        val available = totalLength - position
-        val exposedLength = if (requestedLength == C.LENGTH_UNSET.toLong()) {
-            available
-        } else {
-            minOf(available, requestedLength)
-        }
-        if (entry.payload is ReplayPayload.OnDisk) {
-            val raf = RandomAccessFile(entry.payload.file, "r")
-            try {
-                if (position > 0L) {
-                    raf.seek(position)
-                }
-                replayDiskFile = raf
-            } catch (error: Throwable) {
-                try {
-                    raf.close()
-                } catch (_: IOException) {
-                }
-                throw error
+        try {
+            val totalLength = entry.payload.length
+            val position = dataSpec.position
+            if (position < 0L || position > totalLength) {
+                throw IOException(
+                    "Subtitle replay position $position is outside $totalLength bytes",
+                )
             }
+            val requestedLength = dataSpec.length
+            val available = totalLength - position
+            val exposedLength = if (requestedLength == C.LENGTH_UNSET.toLong()) {
+                available
+            } else {
+                minOf(available, requestedLength)
+            }
+            if (entry.payload is ReplayPayload.OnDisk) {
+                val raf = RandomAccessFile(entry.payload.file, "r")
+                try {
+                    if (position > 0L) {
+                        raf.seek(position)
+                    }
+                    replayDiskFile = raf
+                } catch (error: Throwable) {
+                    try {
+                        raf.close()
+                    } catch (_: IOException) {
+                    }
+                    throw error
+                }
+            }
+            replay = entry
+            replayPosition = position
+            replayLimit = position + exposedLength
+            return exposedLength
+        } catch (error: Throwable) {
+            entry.payload.releaseReader()
+            throw error
         }
-        replay = entry
-        replayPosition = position
-        replayLimit = position + exposedLength
-        return exposedLength
     }
 
     private fun loadFromUpstream(

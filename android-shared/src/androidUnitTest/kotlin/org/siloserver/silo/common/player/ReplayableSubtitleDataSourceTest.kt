@@ -78,6 +78,103 @@ class ReplayableSubtitleDataSourceTest {
             ranged.close()
 
             assertEquals(1, upstream.openCount)
+            assertEquals(1, diskCache.activeSpillCount())
+            factory.release()
+            assertEquals(0, diskCache.activeSpillCount())
+            assertEquals(0, File(cacheRoot, "tmp-spill").listFiles()?.size ?: 0)
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `spill release defers file deletion while an active reader is open and cleans up on close`() {
+        val cacheRoot = Files.createTempDirectory("silo-ass-spill-refcount-test").toFile()
+        try {
+            val payload = ByteArray(1_500_000) { idx -> ('a'.code + (idx % 26)).toByte() }
+            val upstream = RecordingDataSourceFactory(payload, headers = emptyMap())
+            val diskCache = AssSidecarDiskCache(cacheRoot = cacheRoot)
+            val factory = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = upstream,
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
+                diskCache = diskCache,
+            )
+            val uri = Uri.parse("https://example.test/subtitles/active-reader.ass")
+            val reader = factory.createDataSource()
+            assertEquals(payload.size.toLong(), reader.open(DataSpec(uri)))
+            assertEquals(1, diskCache.activeSpillCount())
+
+            // Releasing the factory while a reader is open must keep the file readable until close().
+            factory.release()
+            assertEquals(1, diskCache.activeSpillCount())
+            assertContentEquals(payload, reader.readAll())
+            reader.close()
+
+            assertEquals(0, diskCache.activeSpillCount())
+            assertEquals(0, File(cacheRoot, "tmp-spill").listFiles()?.size ?: 0)
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `ranged reopen after purged stripped spill file refetches from byte zero instead of reading raw offsets`() {
+        val cacheRoot = Files.createTempDirectory("silo-ass-ranged-refetch-test").toFile()
+        try {
+            val prefix = "[Fonts]\nfontname: Fake.ttf\nAAAA\n"
+            val stripped = ByteArray(1_200_000) { idx -> ('A'.code + (idx % 26)).toByte() }
+            val wire = prefix.encodeToByteArray() + stripped
+            val upstream = RecordingDataSourceFactory(wire, headers = emptyMap())
+            val diskCache = AssSidecarDiskCache(cacheRoot = cacheRoot)
+            val factory = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = upstream,
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, _ ->
+                    // Drop the fixed prefix to simulate stripping [Fonts].
+                    var skipped = 0
+                    val prefixLen = prefix.length
+                    object : LibassBridge.InlineFontStreamStripper {
+                        private var written = 0L
+                        override fun feed(chunk: ByteArray, offset: Int, length: Int) {
+                            val toSkip = minOf(length, prefixLen - skipped)
+                            skipped += toSkip
+                            val rem = length - toSkip
+                            if (rem > 0) {
+                                sink.write(chunk, offset + toSkip, rem)
+                                written += rem
+                            }
+                        }
+                        override fun finish(): ByteArray = ByteArray(0)
+                        override fun finishToSink(): LibassBridge.StripResult {
+                            sink.flush()
+                            return LibassBridge.StripResult(written, 0, 0L, true)
+                        }
+                    }
+                },
+                diskCache = diskCache,
+            )
+            val uri = Uri.parse("https://example.test/subtitles/purged-spill.ass")
+            factory.createDataSource().run {
+                assertEquals(stripped.size.toLong(), open(DataSpec(uri)))
+                assertContentEquals(stripped, readAll())
+                close()
+            }
+            // Simulate OS/cache purging the spill file between opens.
+            File(cacheRoot, "tmp-spill").listFiles()?.forEach { assertTrue(it.delete()) }
+
+            val rangeSpec = DataSpec.Builder()
+                .setUri(uri)
+                .setPosition(500_000L)
+                .setLength(256L)
+                .build()
+            factory.createDataSource().run {
+                assertEquals(256L, open(rangeSpec))
+                assertContentEquals(stripped.copyOfRange(500_000, 500_256), readAll())
+                close()
+            }
+            assertEquals(2, upstream.openCount)
+            factory.release()
         } finally {
             cacheRoot.deleteRecursively()
         }

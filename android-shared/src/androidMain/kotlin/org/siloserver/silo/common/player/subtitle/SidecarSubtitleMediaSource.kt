@@ -83,6 +83,8 @@ class SidecarSubtitleMediaSource(
     private val trackFormat: Format? = null,
     /** Called when the sidecar's load starts over on purpose; see [NonGatingSidecarPeriod]. */
     private val onFreshLoad: () -> Unit = {},
+    /** Called when the media source is released so owned sidecar resources (e.g. spill files) are cleaned up. */
+    private val onSourceReleased: () -> Unit = {},
 ) : WrappingMediaSource(child) {
 
     override fun createPeriod(
@@ -99,6 +101,14 @@ class SidecarSubtitleMediaSource(
 
     override fun releasePeriod(mediaPeriod: MediaPeriod) {
         mediaSource.releasePeriod((mediaPeriod as NonGatingSidecarPeriod).delegate)
+    }
+
+    override fun releaseSourceInternal() {
+        try {
+            super.releaseSourceInternal()
+        } finally {
+            onSourceReleased()
+        }
     }
 }
 
