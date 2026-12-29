@@ -115,6 +115,7 @@ public final class LibassBridge {
     private Paint dimmedChildPaint;
     private boolean overlayHidden;
     private boolean hudHidden;
+    private boolean awaitingVideoSizeHidden;
     private boolean pictureInPictureActive;
 
     private final Player.Listener frameSizeSyncListener = new Player.Listener() {
@@ -134,9 +135,11 @@ public final class LibassBridge {
         embeddedFontsSupported = renderingSupported && probeMatroskaIntegration();
         frameSyncedOverlayEnabled = renderingSupported && preferOpenGl;
         if (renderingSupported) {
-            AssRenderType renderType = preferOpenGl
-                    ? AssRenderType.OVERLAY_OPEN_GL
-                    : AssRenderType.OVERLAY_CANVAS;
+            // When the frame-synced SurfaceView GL overlay is active, configure
+            // AssHandler with OVERLAY_CANVAS so a fatal EGL failure falls back
+            // cleanly to CPU Canvas rendering instead of retrying a broken GL
+            // driver. AssHandler computes identical render sizes for both types.
+            AssRenderType renderType = AssRenderType.OVERLAY_CANVAS;
             handlerSlot = new HandlerSlot<>(
                     () -> new ManagedHandler(renderType, this.renderConfig),
                     ManagedHandler::retire
@@ -898,8 +901,19 @@ public final class LibassBridge {
         applyEffectiveOverlayHidden();
     }
 
+    /**
+     * Hides the ASS overlay while the selected video has not yet reported its
+     * dimensions. {@code SurfaceView} does not respect parent view alpha, so
+     * this clears the GL surface directly until video bounds are known.
+     */
+    public void setAwaitingVideoSizeHidden(boolean hidden) {
+        if (awaitingVideoSizeHidden == hidden) return;
+        awaitingVideoSizeHidden = hidden;
+        applyEffectiveOverlayHidden();
+    }
+
     private boolean isEffectivelyHidden() {
-        return overlayHidden || hudHidden;
+        return overlayHidden || hudHidden || awaitingVideoSizeHidden;
     }
 
     private void applyEffectiveOverlayHidden() {
@@ -1045,8 +1059,19 @@ public final class LibassBridge {
         notifySubtitleRendererChanged();
         SubtitleView host = hostRef.get();
         ManagedHandler current = currentHandler();
-        if (host != null && current != null && !current.isRetired()) {
-            attachLegacyOverlay(host, current);
+        if (host != null) {
+            // Reconcile child visibilities that setCuesHiddenForHud() may have
+            // hidden individually while the frame-synced SurfaceView was active.
+            for (int index = 0; index < host.getChildCount(); index++) {
+                View child = host.getChildAt(index);
+                if (!(child instanceof FrameSyncedAssOverlayView)) {
+                    child.setVisibility(View.VISIBLE);
+                }
+            }
+            host.setVisibility(hudHidden ? View.INVISIBLE : View.VISIBLE);
+            if (current != null && !current.isRetired()) {
+                attachLegacyOverlay(host, current);
+            }
         }
     }
 

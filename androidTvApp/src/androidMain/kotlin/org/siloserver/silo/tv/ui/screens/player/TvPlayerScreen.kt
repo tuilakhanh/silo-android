@@ -2687,8 +2687,13 @@ fun TvPlayerScreen(
         liftSubtitlesClearOfControls(subtitleManager, subtitleView, cueReachPx)
     }
     DisposableEffect(subtitleManager, playerViewRef) {
+        val subtitleView = playerViewRef?.subtitleView
         onDispose {
-            playerViewRef?.subtitleView?.let { subtitleManager.setCuesHiddenForHud(it, hidden = false) }
+            if (subtitleView != null) {
+                subtitleManager.setCuesHiddenForHud(subtitleView, hidden = false)
+            } else {
+                subtitleManager.clearHudHidden()
+            }
         }
     }
     // The subtitle manager resizes and moves the canvas on its own (video

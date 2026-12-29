@@ -160,6 +160,13 @@ class SubtitleManager(
     fun setCuesHiddenForHud(subtitleView: SubtitleView, hidden: Boolean) {
         val bridge = libassBridge
         if (bridge == null || !bridge.isFrameSyncedOverlayActive) {
+            bridge?.setHudHidden(hidden)
+            for (index in 0 until subtitleView.childCount) {
+                val child = subtitleView.getChildAt(index)
+                if (child !is android.view.SurfaceView) {
+                    child.visibility = View.VISIBLE
+                }
+            }
             subtitleView.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
             return
         }
@@ -172,6 +179,11 @@ class SubtitleManager(
                 child.visibility = childVisibility
             }
         }
+    }
+
+    /** Clears HUD-hidden state on the bridge even if the host view was already detached. */
+    fun clearHudHidden() {
+        libassBridge?.setHudHidden(false)
     }
 
     /** Drawn from the player's clock beside whatever the first subtitle is; see [placeSecondaryCue]. */
@@ -1800,6 +1812,7 @@ private class SubtitleVideoRectSync(
             player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
             (player.videoSize.width <= 0 || player.videoSize.height <= 0)
         subtitleView.alpha = if (awaitingSize) 0f else 1f
+        libassBridge?.setAwaitingVideoSizeHidden(awaitingSize)
     }
 
     fun updateAndReconcileAfterLayout() {
@@ -2417,6 +2430,7 @@ private class SubtitleVideoRectSync(
         val playerView = (view as? PlayerView) ?: playerViewRef.get()
         setContentFrameClipping(clipped = true)
         playerView?.subtitleView?.alpha = 1f
+        libassBridge?.setAwaitingVideoSizeHidden(false)
         isDisposed = true
         reconciliationGeneration++
         clearPendingPostLayoutUpdate()
