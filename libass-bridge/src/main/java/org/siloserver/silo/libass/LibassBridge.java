@@ -160,6 +160,16 @@ public final class LibassBridge {
     }
 
     /**
+     * Returns whether {@code view} is a libass overlay child managed directly by
+     * this bridge (either {@link FrameSyncedAssOverlayView} or legacy
+     * {@link AssSubtitleView}), so host HUD toggles do not clobber covering-track
+     * or awaiting-video-size visibility state.
+     */
+    public boolean isLibassOverlayView(View view) {
+        return view instanceof FrameSyncedAssOverlayView || view instanceof AssSubtitleView;
+    }
+
+    /**
      * Compact diagnostic snapshot of the frame-synced overlay pipeline
      * (resolution, adaptive level, cache hit rate, queue size, late/missed
      * counts), or {@code null} when the frame-synced overlay is inactive.

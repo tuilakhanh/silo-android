@@ -163,7 +163,7 @@ class SubtitleManager(
             bridge?.setHudHidden(hidden)
             for (index in 0 until subtitleView.childCount) {
                 val child = subtitleView.getChildAt(index)
-                if (child !is android.view.SurfaceView) {
+                if (child !is android.view.SurfaceView && bridge?.isLibassOverlayView(child) != true) {
                     child.visibility = View.VISIBLE
                 }
             }
@@ -175,7 +175,7 @@ class SubtitleManager(
         val childVisibility = if (hidden) View.INVISIBLE else View.VISIBLE
         for (index in 0 until subtitleView.childCount) {
             val child = subtitleView.getChildAt(index)
-            if (child !is android.view.SurfaceView) {
+            if (child !is android.view.SurfaceView && !bridge.isLibassOverlayView(child)) {
                 child.visibility = childVisibility
             }
         }
