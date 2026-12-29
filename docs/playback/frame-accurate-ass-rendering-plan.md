@@ -472,34 +472,61 @@ stalling video.
 Implemented across staged commits:
 
 - **Stage 0 (Inline `[Fonts]`, tiered config, HLS capability, live Stats HUD):**
-  - `AssInlineFontExtractor` extracts UUencoded `[Fonts]` blocks from sidecar
-    `.ass` scripts into `AssFontSession` (deduplicated, 16 MiB/font, 64 MiB
-    dedicated inline budget, cleared on playlist replacement) and strips
-    `[Fonts]` before passing the script to `AssTrack.readBuffer(...)` to avoid
-    native libass font duplication. Sidecar `.ass` reads use a 96 MiB ceiling
-    (`MAX_ASS_SUBTITLE_BYTES`) to accommodate ~33% UUencoding expansion.
+  - `AssInlineFontExtractor` streams UUencoded `[Fonts]` blocks out of sidecar
+    `.ass` scripts directly into native libass via `AssFontSession` (deduplicated,
+    capped at 256 fonts, cleared on every media item transition after releasing
+    all tracked `AssRender`/`AssTrack` handles) and writes stripped scripts to a
+    bounded `OutputStream` sink. Tiered single-font caps (`LOW_RAM` 16 MiB,
+    `MID` 24 MiB, `HIGH` standard ART heap 32 MiB, `HIGH` large heap 48 MiB) keep
+    2× `Arrays.copyOf` peak allocations within ART heap headroom, while overall
+    native font budgets scale `64 / 160 / 256 MiB` and streaming ASS sidecars
+    support up to `512 MiB` wire / `256 MiB` stripped when native libass is
+    available (falling back to conservative `MAX_SUBTITLE_BYTES` when native
+    libass is unavailable and Media3's `SubtitleExtractor` runs).
+  - `StreamingAssExtractor` feeds stripped ASS scripts to native
+    `ass_process_data` in 128 KiB line-aligned chunks, while
+    `SubtitleFontBundleLoader` awaits server font bundles before returning the
+    first chunk so external fonts are registered before byte 0 is parsed.
+  - `AssSidecarDiskCache` persists heavy (`>= 4 MiB` wire) stripped ASS scripts
+    and decoded fonts across playback sessions keyed by stable
+    `origin+basePath|serverTrackId` + HTTP `ETag`/`Last-Modified`/`Content-Length`
+    (manifest `v2` with exact file-size integrity checks, 10% free-space cap,
+    512 MiB free-space floor, 7-day TTL, honoring `Cache-Control: no-store`, and
+    aborting persistence if any inline font is dropped or over cap). Uncached
+    scripts > 1 MiB spill to ref-counted temporary files cleaned up on
+    `SidecarSubtitleMediaSource.releaseSourceInternal()` under a 256 MiB total
+    spill cap.
   - `AssOverlayRenderConfig` scales libass cache (`32 / 64 / 128 MiB`) and
     render pixel cap (`720p` on low-RAM devices, `1080p` standard) from device
-    memory signals.
+    RAM/heap signals.
   - `PlaybackCapabilityDetector` advertises `fontAttachments = libassRendering`
     on `DELIVERY_CLASS_HLS`.
   - Both phone and TV stats HUDs report the live active subtitle renderer
-    (`libass (frame-synced)`, `libass (legacy)`, or `Media3Text`).
-- **Stage 1 (Frame-synced `SurfaceView` GL overlay):**
+    (`libass (frame-synced)`, `libass (tunneled-clock)`, `libass (legacy)`, or
+    `Media3Text`).
+- **Stage 1 (Frame-synced `SurfaceView` GL overlay & TV tunneling):**
   - Clean-room `SubtitleFrame`, `AssGlDisplayThread`, and
     `FrameSyncedAssOverlayView` (`setZOrderMediaOverlay(true)`,
     `PixelFormat.TRANSLUCENT`, resolution-capped `SurfaceHolder.setFixedSize`,
     `ExoPlayer.setVideoFrameMetadataListener`, `EGLExt.eglPresentationTimeANDROID`,
     shader-based brightness dimming & top-center TV controls-lift scaling,
-    synchronous `surfaceDestroyed` teardown, and automatic fallback to legacy
-    `AssSubtitleView` + `SiloLibassRenderer` on fatal EGL failure).
+    window-surface-first synchronous `surfaceDestroyed` teardown with urgent-wait
+    cancellation, and automatic fallback to `OVERLAY_CANVAS` `AssSubtitleView` +
+    `SiloLibassRenderer` on fatal EGL failure with reconciled HUD visibility).
+  - When Android TV tunneled playback is active (`ExoPlayer.isTunnelingEnabled()`),
+    Media3 does not invoke `VideoFrameMetadataListener`; `SiloLibassRenderer`
+    automatically drives `FrameSyncedAssOverlayView.onTunneledClockTick()` and
+    hands back to `VideoFrameMetadataListener` if tunneling turns off (e.g. at
+    non-1× playback speeds).
 - **Stage 2 (Lookahead prerenderer, adaptive quality, and JVM unit tests):**
-  - Clean-room `FrameIntervalEstimator`, `SubtitleFrameQueue` (with
-    identity-deduplicated byte accounting), `AdaptiveSubtitleLevelController`
-    (1.0 → 0.75 → 0.50 → 0.50 half-rate with exponential recovery backoff),
+  - Clean-room `FrameIntervalEstimator`, `SubtitleFrameQueue` (exact `assTimeMs`
+    matching on full-rate frames with identity-deduplicated byte accounting),
+    `AdaptiveSubtitleLevelController` (`1.0 → 0.75 → 0.50 → 0.50` half-rate
+    with `playbackSpeed`-scaled budgets and exponential recovery backoff),
     `OverlayFrameStats`, and `AssPrerenderThread` (shared EGL ES 2.0 context +
-    `glFinish()` with graceful `ALPHA_8` bitmap fallback, urgent miss
-    preemption, buffered-position clamping, and VFR misprediction pause).
+    `glFinish()` with graceful `ALPHA_8` bitmap fallback, monotonic
+    `contentGeneration` fencing, urgent miss preemption, buffered-position
+    clamping, and VFR misprediction pause).
 - **Stage 3 (Phone/TV polish & diagnostics):**
   - Phone Picture-in-Picture reduced-power mode pauses speculative lookahead in
     the small PiP window and resumes cleanly on full-screen return; zombie
@@ -508,10 +535,15 @@ Implemented across staged commits:
 
 ### Remaining On-Device Verification Checklist
 
+- [x] **Large external `.ass` with inline `[Fonts]` (Phone — Pixel 8):**
+      Verified 174 MiB wire (`31` embedded fonts / `28 MiB` + `135 MiB`
+      stripped script) loads cleanly with zero OOM, accurate embedded typefaces,
+      and clean seeks/timing resets.
 - [ ] **Frame accuracy (Direct Play MKV & external `.ass`):** Verify 0-frame
       transitions on 23.976fps and 60fps typesetting/karaoke on phone and TV.
-- [ ] **Inline ASS `[Fonts]`:** Verify sidecar `.ass` with embedded `[Fonts]`
-      renders with authored typefaces and releases fonts on playlist replacement.
+- [ ] **Android TV tunneled playback & HUD:** Confirm continuous ASS subtitles
+      with tunneling enabled (e.g. Shield / Google TV), speed-change transitions,
+      and HUD hide/restore + controls lift.
 - [ ] **HDR dimming & TV controls lift:** Confirm smooth dimming via
       `uBrightness` and unclipped top-center scaling via `uLiftScale`.
 - [ ] **Phone PiP & surface recovery:** Enter/exit PiP and trigger surface
