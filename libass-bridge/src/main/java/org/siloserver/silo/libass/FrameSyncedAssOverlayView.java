@@ -109,7 +109,12 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
             }
             AssGlDisplayThread thread = displayThread;
             if (thread != null) {
-                thread.requestFrame(presentationTimeUs, releaseTimeNs, false);
+                thread.requestFrame(
+                        presentationTimeUs,
+                        releaseTimeNs,
+                        false,
+                        AssGlDisplayThread.RequestMode.LIVE_FRAME_SYNCED
+                );
             }
         }
     };
@@ -143,7 +148,12 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         lastTunneledDispatchNs = nowNs;
         AssGlDisplayThread thread = displayThread;
         if (thread != null) {
-            thread.requestFrame(mediaPositionUs, C.TIME_UNSET, false);
+            thread.requestFrame(
+                    mediaPositionUs,
+                    C.TIME_UNSET,
+                    false,
+                    AssGlDisplayThread.RequestMode.LIVE_CLOCK_DRIVEN
+            );
         }
     }
 
@@ -476,7 +486,12 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
                         videoPtsUs -> {
                             AssGlDisplayThread active = threadHolder[0];
                             if (active != null) {
-                                active.requestFrame(videoPtsUs, C.TIME_UNSET, false);
+                                active.requestFrame(
+                                        videoPtsUs,
+                                        C.TIME_UNSET,
+                                        false,
+                                        AssGlDisplayThread.RequestMode.PAUSED_OR_SEEK
+                                );
                             }
                         },
                         stats
@@ -532,7 +547,12 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         if (thread == null) return;
         long ptsUs = resolveCurrentPtsUs();
         if (ptsUs != C.TIME_UNSET) {
-            thread.requestFrame(ptsUs, C.TIME_UNSET, forceFresh);
+            thread.requestFrame(
+                    ptsUs,
+                    C.TIME_UNSET,
+                    forceFresh,
+                    AssGlDisplayThread.RequestMode.PAUSED_OR_SEEK
+            );
         }
     }
 

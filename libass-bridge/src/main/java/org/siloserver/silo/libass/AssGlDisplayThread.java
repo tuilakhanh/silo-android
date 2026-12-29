@@ -83,6 +83,13 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             1f, 1f,
     };
 
+    /** Distinguishes live video callbacks, TV tunneled clock ticks, and paused/seek redraws. */
+    enum RequestMode {
+        LIVE_FRAME_SYNCED,
+        LIVE_CLOCK_DRIVEN,
+        PAUSED_OR_SEEK
+    }
+
     /** Result of asking a {@link FrameSource} for the frame at a timestamp. */
     static final class FrameLookup {
         static final FrameLookup UNCHANGED = new FrameLookup(Kind.UNCHANGED, null);
@@ -128,7 +135,8 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                 long releaseTimeNs,
                 int surfaceWidth,
                 int surfaceHeight,
-                boolean forceFresh
+                boolean forceFresh,
+                RequestMode mode
         );
 
         /**
@@ -150,11 +158,13 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         final long videoPtsUs;
         final long releaseTimeNs;
         final boolean forceFresh;
+        final RequestMode mode;
 
-        FrameRequest(long videoPtsUs, long releaseTimeNs, boolean forceFresh) {
+        FrameRequest(long videoPtsUs, long releaseTimeNs, boolean forceFresh, RequestMode mode) {
             this.videoPtsUs = videoPtsUs;
             this.releaseTimeNs = releaseTimeNs;
             this.forceFresh = forceFresh;
+            this.mode = mode;
         }
     }
 
@@ -237,14 +247,15 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
      * {@code VideoFrameMetadataListener} thread or UI thread. Coalesces rapid
      * requests so the GL thread always processes the newest frame.
      */
-    void requestFrame(long videoPtsUs, long releaseTimeNs, boolean forceFresh) {
+    void requestFrame(long videoPtsUs, long releaseTimeNs, boolean forceFresh, RequestMode mode) {
         if (released) return;
         Handler h = handler;
         if (h == null) return;
-        FrameRequest next = new FrameRequest(videoPtsUs, releaseTimeNs, forceFresh);
+        RequestMode resolvedMode = mode != null ? mode : RequestMode.PAUSED_OR_SEEK;
+        FrameRequest next = new FrameRequest(videoPtsUs, releaseTimeNs, forceFresh, resolvedMode);
         FrameRequest prev = pendingRequest.getAndUpdate(existing -> {
             if (existing != null && existing.forceFresh && !forceFresh) {
-                return new FrameRequest(videoPtsUs, releaseTimeNs, true);
+                return new FrameRequest(videoPtsUs, releaseTimeNs, true, resolvedMode);
             }
             return next;
         });
@@ -638,7 +649,8 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                 request.releaseTimeNs,
                 currentSurfaceWidth,
                 currentSurfaceHeight,
-                forceFresh
+                forceFresh,
+                request.mode
         );
 
         if (released) {
