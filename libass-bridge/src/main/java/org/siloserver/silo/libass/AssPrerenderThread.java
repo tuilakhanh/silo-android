@@ -18,9 +18,11 @@ import androidx.media3.common.util.UnstableApi;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
 
 import io.github.peerless2012.ass.AssFrame;
@@ -59,6 +61,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private static final long BUFFERED_LOOKAHEAD_SLACK_US = 200_000L;
 
     private static final class UrgentRequest {
+        final long generation;
         final long videoPtsUs;
         final long assTimeMs;
         final int surfaceWidth;
@@ -70,6 +73,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         final AtomicReference<SubtitleFrame> result = new AtomicReference<>(null);
 
         UrgentRequest(
+                long generation,
                 long videoPtsUs,
                 long assTimeMs,
                 int surfaceWidth,
@@ -77,6 +81,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
                 boolean forceFresh,
                 boolean wakeOnLateResult
         ) {
+            this.generation = generation;
             this.videoPtsUs = videoPtsUs;
             this.assTimeMs = assTimeMs;
             this.surfaceWidth = surfaceWidth;
@@ -91,6 +96,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private final LongSupplier subtitleOffsetUs;
     private final LongSupplier bufferedPositionUs;
     private final BooleanSupplier isPlaying;
+    private final DoubleSupplier playbackSpeed;
     private final BooleanSupplier reducedPowerMode;
     private final Consumer<int[]> deferredTextureDeleter;
     private final java.util.function.LongConsumer onLateUrgentReady;
@@ -101,6 +107,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private final SubtitleFrameQueue<SubtitleFrame> frameQueue;
     private final AtomicReference<UrgentRequest> pendingUrgent = new AtomicReference<>(null);
     private final AtomicReference<UrgentRequest> inFlightUrgent = new AtomicReference<>(null);
+    private final AtomicLong contentGeneration = new AtomicLong(0L);
 
     private HandlerThread workerThread;
     private volatile Handler workerHandler;
@@ -132,6 +139,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             LongSupplier subtitleOffsetUs,
             LongSupplier bufferedPositionUs,
             BooleanSupplier isPlaying,
+            DoubleSupplier playbackSpeed,
             BooleanSupplier reducedPowerMode,
             Consumer<int[]> deferredTextureDeleter,
             java.util.function.LongConsumer onLateUrgentReady,
@@ -142,6 +150,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         this.subtitleOffsetUs = subtitleOffsetUs;
         this.bufferedPositionUs = bufferedPositionUs;
         this.isPlaying = isPlaying;
+        this.playbackSpeed = playbackSpeed;
         this.reducedPowerMode = reducedPowerMode;
         this.deferredTextureDeleter = deferredTextureDeleter;
         this.onLateUrgentReady = onLateUrgentReady;
@@ -227,13 +236,15 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         if (!forceFresh && !reducedPower) {
             SubtitleFrame queued = frameQueue.takeMatching(
                     videoPtsUs,
-                    intervalEstimator.matchToleranceUs()
+                    intervalEstimator.matchToleranceUs(),
+                    assTimeMs
             );
             if (queued != null) {
                 mispredictionStreak = 0;
                 if (livePlaybackFrame && System.nanoTime() > releaseTimeNs) {
                     stats.late.incrementAndGet();
                 }
+                stats.cacheHits.incrementAndGet();
                 stats.presented.incrementAndGet();
                 publishQueueMetrics();
                 scheduleLookahead();
@@ -241,17 +252,20 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             }
 
             if (livePlaybackFrame) {
+                long nowNs = System.nanoTime();
+                boolean speculationPaused = nowNs < speculationPausedUntilNs;
                 if (!frameQueue.isEmpty()) {
                     stats.mispredicted.incrementAndGet();
                     mispredictionStreak++;
                     if (mispredictionStreak >= MISPREDICTION_PAUSE_THRESHOLD) {
-                        speculationPausedUntilNs = System.nanoTime() + SPECULATION_PAUSE_NS;
+                        speculationPausedUntilNs = nowNs + SPECULATION_PAUSE_NS;
                         mispredictionStreak = 0;
                         frameQueue.clear();
                     }
                 }
                 stats.missed.incrementAndGet();
-                if (levelController.recordMissedFrame(System.nanoTime())) {
+                // Do not treat expected misses during a VFR speculation pause as rendering overload.
+                if (!speculationPaused && levelController.recordMissedFrame(nowNs)) {
                     stats.level = levelController.level();
                     frameQueue.clear();
                 }
@@ -262,7 +276,9 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
 
         // Queue miss or forced fresh render: preempt lookahead with an urgent synchronous render.
         boolean wakeOnLate = !livePlaybackFrame;
+        long requestGen = contentGeneration.get();
         UrgentRequest urgent = new UrgentRequest(
+                requestGen,
                 videoPtsUs,
                 assTimeMs,
                 width,
@@ -305,12 +321,14 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             inFlightUrgent.compareAndSet(urgent, null);
         }
 
-        if (stopping) {
+        if (stopping || contentGeneration.get() != requestGen) {
             SubtitleFrame lateResult = urgent.result.getAndSet(null);
             if (lateResult != null) {
                 lateResult.release(deferredTextureDeleter);
             }
-            return AssGlDisplayThread.FrameLookup.EMPTY;
+            return stopping
+                    ? AssGlDisplayThread.FrameLookup.EMPTY
+                    : AssGlDisplayThread.FrameLookup.UNCHANGED;
         }
 
         if (livePlaybackFrame && System.nanoTime() > releaseTimeNs) {
@@ -367,12 +385,13 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     }
 
     private void invalidateQueue() {
+        contentGeneration.incrementAndGet();
         frameQueue.clear();
         publishQueueMetrics();
         Handler h = workerHandler;
         if (h != null && !stopping) {
             h.removeMessages(MSG_INVALIDATE);
-            h.sendEmptyMessage(MSG_INVALIDATE);
+            h.sendMessageAtFrontOfQueue(h.obtainMessage(MSG_INVALIDATE));
         }
     }
 
@@ -464,7 +483,9 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         UrgentRequest request = pendingUrgent.getAndSet(null);
         if (request == null) return;
         try {
-            if (stopping || (request.timedOut.get() && !request.wakeOnLateResult)) {
+            if (stopping
+                    || request.generation != contentGeneration.get()
+                    || (request.timedOut.get() && !request.wakeOnLateResult)) {
                 return;
             }
             SubtitleFrame rendered = renderSingleFrame(
@@ -474,14 +495,25 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
                     request.surfaceHeight,
                     request.forceFresh
             );
+            if (stopping || request.generation != contentGeneration.get()) {
+                return;
+            }
             // Transfer one owned reference to the caller, unless it timed out concurrently.
             SubtitleFrame retained = rendered.retain();
             request.result.set(retained);
             if (request.timedOut.get()) {
                 SubtitleFrame unclaimed = request.result.getAndSet(null);
                 if (unclaimed != null) {
-                    if (request.wakeOnLateResult && !stopping && onLateUrgentReady != null) {
-                        frameQueue.offer(request.videoPtsUs, unclaimed, unclaimed.estimatedBytes);
+                    if (request.wakeOnLateResult
+                            && !stopping
+                            && request.generation == contentGeneration.get()
+                            && onLateUrgentReady != null) {
+                        frameQueue.offer(
+                                request.videoPtsUs,
+                                request.assTimeMs,
+                                unclaimed,
+                                unclaimed.estimatedBytes
+                        );
                         publishQueueMetrics();
                         onLateUrgentReady.accept(request.videoPtsUs);
                     } else {
@@ -499,6 +531,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         if (!isPlaying.getAsBoolean() || reducedPowerMode.getAsBoolean()) return;
         if (System.nanoTime() < speculationPausedUntilNs) return;
 
+        final long burstGen = contentGeneration.get();
         long anchor = anchorVideoPtsUs;
         int w = surfaceWidth;
         int h = surfaceHeight;
@@ -526,6 +559,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         int produced = 0;
         while (produced < MAX_LOOKAHEAD_STEPS_PER_BURST
                 && !stopping
+                && contentGeneration.get() == burstGen
                 && pendingUrgent.get() == null
                 && nextPtsUs <= lookaheadHorizonUs
                 && frameQueue.totalBytes() < renderConfig.maxQueueBytes()) {
@@ -533,13 +567,17 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             SubtitleFrame frame = assTimeMs < 0L
                     ? SubtitleFrame.EMPTY
                     : renderSingleFrame(nextPtsUs, assTimeMs, w, h, false);
+            if (stopping || contentGeneration.get() != burstGen) {
+                break;
+            }
 
-            frameQueue.offer(nextPtsUs, frame.retain(), frame.estimatedBytes);
+            frameQueue.offer(nextPtsUs, assTimeMs, frame.retain(), frame.estimatedBytes);
             stats.prerendered.incrementAndGet();
             if (halfRate) {
                 long pairedPtsUs = nextPtsUs + intervalUs;
                 if (pairedPtsUs <= lookaheadHorizonUs) {
-                    frameQueue.offer(pairedPtsUs, frame.retain(), frame.estimatedBytes);
+                    // Half-rate intentionally reuses one rasterized frame across two video frames.
+                    frameQueue.offer(pairedPtsUs, Long.MIN_VALUE, frame.retain(), frame.estimatedBytes);
                 }
             }
             nextPtsUs += stepUs;
@@ -550,6 +588,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
 
         // If horizon still has room and we hit our per-burst cap, yield to urgent/control messages and continue.
         if (!stopping
+                && contentGeneration.get() == burstGen
                 && pendingUrgent.get() == null
                 && isPlaying.getAsBoolean()
                 && nextPtsUs <= lookaheadHorizonUs
@@ -618,18 +657,13 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         long startNs = System.nanoTime();
         AssTexType texType = useNativeTextures ? AssTexType.TEXTURE : AssTexType.BITMAP_ALPHA;
         AssFrame assFrame = render.renderFrame(assTimeMs, texType);
-        if (assFrame != null && assFrame.getChanged() == 0 && lastWorkerFrame.isEmpty()) {
-            // Guard against stale EMPTY cache when libass reports unchanged for an active image.
-            render.setFrameSize(Math.max(2, renderW - 2), renderH);
-            render.setFrameSize(renderW, renderH);
-            assFrame = render.renderFrame(assTimeMs, texType);
-        }
         if (useNativeTextures && assFrame != null && assFrame.getChanged() != 0) {
             // Ensure texture uploads on the shared context are complete before display thread binds them.
             GLES20.glFinish();
         }
         long endNs = System.nanoTime();
-        long budgetNs = Math.max(8_000_000L, intervalEstimator.intervalUs() * 1_000L);
+        double speed = Math.max(0.25, playbackSpeed.getAsDouble());
+        long budgetNs = Math.max(4_000_000L, (long) ((intervalEstimator.intervalUs() * 1_000.0) / speed));
         if (levelController.recordRenderSample(endNs - startNs, budgetNs, endNs)) {
             stats.level = levelController.level();
             frameQueue.clear();

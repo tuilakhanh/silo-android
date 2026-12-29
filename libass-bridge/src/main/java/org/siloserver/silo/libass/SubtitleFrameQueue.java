@@ -18,11 +18,13 @@ final class SubtitleFrameQueue<T> {
 
     private static final class Entry<T> {
         final long ptsUs;
+        final long assTimeMs;
         final T payload;
         final long payloadBytes;
 
-        Entry(long ptsUs, T payload, long payloadBytes) {
+        Entry(long ptsUs, long assTimeMs, T payload, long payloadBytes) {
             this.ptsUs = ptsUs;
+            this.assTimeMs = assTimeMs;
             this.payload = payload;
             this.payloadBytes = Math.max(0L, payloadBytes);
         }
@@ -43,7 +45,16 @@ final class SubtitleFrameQueue<T> {
      * exact same {@code ptsUs} already exists, the older entry is released.
      */
     synchronized void offer(long ptsUs, T payload, long payloadBytes) {
-        Entry<T> entry = new Entry<>(ptsUs, payload, payloadBytes);
+        offer(ptsUs, Long.MIN_VALUE, payload, payloadBytes);
+    }
+
+    /**
+     * Appends or inserts a frame in ascending PTS order, tagged with the exact
+     * {@code assTimeMs} it was rasterized for (or {@link Long#MIN_VALUE} for a
+     * wildcard/half-rate paired frame).
+     */
+    synchronized void offer(long ptsUs, long assTimeMs, T payload, long payloadBytes) {
+        Entry<T> entry = new Entry<>(ptsUs, assTimeMs, payload, payloadBytes);
         if (entries.isEmpty() || ptsUs > entries.peekLast().ptsUs) {
             entries.addLast(entry);
             trackAdded(entry);
@@ -93,6 +104,17 @@ final class SubtitleFrameQueue<T> {
      * passed to {@code releaser}).
      */
     synchronized T takeMatching(long targetPtsUs, long toleranceUs) {
+        return takeMatching(targetPtsUs, toleranceUs, Long.MIN_VALUE);
+    }
+
+    /**
+     * Variant of {@link #takeMatching(long, long)} that also requires the
+     * queued frame's rasterized {@code assTimeMs} to match
+     * {@code expectedAssTimeMs} (unless either value is {@link Long#MIN_VALUE}),
+     * preventing a predicted frame at {@code 999 ms} from falsely matching a
+     * cue boundary at {@code 1000 ms}.
+     */
+    synchronized T takeMatching(long targetPtsUs, long toleranceUs, long expectedAssTimeMs) {
         long minAcceptable = targetPtsUs - toleranceUs;
         long maxAcceptable = targetPtsUs + toleranceUs;
         dropBefore(minAcceptable);
@@ -104,6 +126,11 @@ final class SubtitleFrameQueue<T> {
             Entry<T> candidate = it.next();
             if (candidate.ptsUs > maxAcceptable) {
                 break;
+            }
+            if (expectedAssTimeMs != Long.MIN_VALUE
+                    && candidate.assTimeMs != Long.MIN_VALUE
+                    && candidate.assTimeMs != expectedAssTimeMs) {
+                continue;
             }
             long distance = Math.abs(candidate.ptsUs - targetPtsUs);
             if (distance <= bestDistance) {

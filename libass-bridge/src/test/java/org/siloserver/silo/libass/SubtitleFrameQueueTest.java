@@ -75,4 +75,20 @@ public final class SubtitleFrameQueueTest {
         assertEquals(20_000L, queue.headPtsUs());
         assertEquals(30_000L, queue.tailPtsUs());
     }
+
+    @Test
+    public void refusesCrossMillisecondMatchOnCueBoundary() {
+        List<Object> released = new ArrayList<>();
+        SubtitleFrameQueue<Object> queue = new SubtitleFrameQueue<>(released::add);
+        Object frameAt999 = new Object();
+        Object frameAt1000 = new Object();
+
+        // Predicted PTS at 999.8ms (assTimeMs=999) must NOT match video PTS 1000.0ms (assTimeMs=1000).
+        queue.offer(999_800L, 999L, frameAt999, 1024L);
+        assertNull(queue.takeMatching(1_000_000L, 12_000L, 1000L));
+
+        // Exact assTimeMs match succeeds even with sub-millisecond PTS quantization drift.
+        queue.offer(1_000_200L, 1000L, frameAt1000, 1024L);
+        assertSame(frameAt1000, queue.takeMatching(1_000_000L, 12_000L, 1000L));
+    }
 }

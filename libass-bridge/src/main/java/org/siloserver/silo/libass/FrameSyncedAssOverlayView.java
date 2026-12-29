@@ -37,7 +37,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private static final long BUFFERED_POSITION_POLL_MS = 250L;
     private static final long PIP_FRAME_THROTTLE_NS = 100_000_000L; // ~10fps in small PiP window
     private static final long TUNNELED_CLOCK_MIN_INTERVAL_NS = 16_000_000L; // ~60Hz max in tunneled mode
-    private static final long STREAM_CLOCK_OFFSET_THRESHOLD_US = 50_000L;
+    private static final long STREAM_CLOCK_OFFSET_THRESHOLD_US = 500_000L;
 
     private final AssHandler assHandler;
     private final AssOverlayRenderConfig renderConfig;
@@ -60,6 +60,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private float liftScale = 1f;
     private volatile boolean overlayHidden = false;
     private volatile boolean detached = false;
+    private volatile float playbackSpeed = 1f;
     private boolean pollingBufferedPosition = false;
     private volatile long lastPipDispatchNs = 0L;
     private volatile long lastTunneledDispatchNs = 0L;
@@ -183,6 +184,13 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         }
 
         @Override
+        public void onPlaybackParametersChanged(
+                androidx.media3.common.PlaybackParameters playbackParameters
+        ) {
+            playbackSpeed = Math.max(0.25f, playbackParameters.speed);
+        }
+
+        @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             playing.set(isPlaying);
             if (isPlaying) {
@@ -250,6 +258,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         if (listenersRegistered || detached) return;
         listenersRegistered = true;
         playing.set(player.isPlaying());
+        playbackSpeed = Math.max(0.25f, player.getPlaybackParameters().speed);
         updateStreamClockAndBuffer(player);
         player.setVideoFrameMetadataListener(frameMetadataListener);
         player.addListener(playerStateListener);
@@ -449,6 +458,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
                         subtitleOffsetUs,
                         bufferedPositionUs::get,
                         playing::get,
+                        () -> playbackSpeed,
                         reducedPowerMode::get,
                         textureIds -> {
                             AssGlDisplayThread active = threadHolder[0];

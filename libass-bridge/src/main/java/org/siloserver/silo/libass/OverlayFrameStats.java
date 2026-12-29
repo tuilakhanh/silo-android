@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicLong;
 final class OverlayFrameStats {
 
     final AtomicLong presented = new AtomicLong();
+    final AtomicLong cacheHits = new AtomicLong();
     final AtomicLong unchanged = new AtomicLong();
     final AtomicLong late = new AtomicLong();
     final AtomicLong missed = new AtomicLong();
@@ -25,6 +26,7 @@ final class OverlayFrameStats {
 
     void reset() {
         presented.set(0L);
+        cacheHits.set(0L);
         unchanged.set(0L);
         late.set(0L);
         missed.set(0L);
@@ -40,10 +42,11 @@ final class OverlayFrameStats {
     }
 
     String formatSummary() {
-        long totalLookups = presented.get() + unchanged.get();
+        long hits = cacheHits.get();
         long misses = missed.get();
+        long totalLookups = hits + misses;
         int hitPct = totalLookups > 0L
-                ? (int) Math.max(0L, Math.min(100L, ((totalLookups - misses) * 100L) / totalLookups))
+                ? (int) Math.max(0L, Math.min(100L, (hits * 100L) / totalLookups))
                 : 100;
         double queueMiB = queueBytes / (1024.0 * 1024.0);
         return String.format(
