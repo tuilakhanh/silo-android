@@ -658,6 +658,49 @@ public final class LibassBridge {
         return extractors;
     }
 
+    /**
+     * Creates a standalone {@link SafeAssMatroskaExtractor} with production flags ({@code 0})
+     * for host-side Robolectric tests without exposing {@code ass-media} types outside
+     * {@code :libass-bridge}.
+     */
+    public static Extractor createMatroskaExtractorForTest(
+            SubtitleParser.Factory subtitleParserFactory
+    ) {
+        AssFontSession.NativeSink noOpSink = new AssFontSession.NativeSink() {
+            @Override
+            public void addFont(String name, byte[] data) {
+            }
+
+            @Override
+            public boolean isNativeAssInitialized() {
+                return false;
+            }
+
+            @Override
+            public void clearNativeFonts() {
+            }
+
+            @Override
+            public void release() {
+            }
+        };
+        AssFontSession session = new AssFontSession(noOpSink);
+        AssHandler handler = new AssHandler(AssRenderType.OVERLAY_CANVAS, new AssHandlerConfig());
+        return new SafeAssMatroskaExtractor(
+                subtitleParserFactory,
+                handler,
+                session,
+                session.currentMediaGeneration(),
+                /* flags= */ 0
+        );
+    }
+
+    public static androidx.media3.common.util.ParsableByteArray matroskaSubtitleSampleForTest(
+            Extractor extractor
+    ) {
+        return ((SafeAssMatroskaExtractor) extractor).getSubtitleSample$lib_ass_media_release();
+    }
+
     private void syncOverlayFrameSizeLater() {
         AssSubtitleView overlay = overlayRef.get();
         if (overlay != null) overlay.post(this::syncOverlayFrameSize);
