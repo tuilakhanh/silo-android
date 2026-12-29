@@ -19,6 +19,8 @@ import java.util.zip.CRC32;
 final class AssFontSession {
     static final int MAX_SINGLE_FONT_BYTES = 16 * 1024 * 1024; // 16 MiB
     static final long MAX_TOTAL_FONT_BYTES = 64L * 1024L * 1024L; // 64 MiB
+    static final int MAX_LOADED_FONT_COUNT = 256;
+    static final int MAX_FONT_NAME_LENGTH = 512;
 
     /**
      * What a server font bundle may add, the most the server sends. It is
@@ -214,7 +216,7 @@ final class AssFontSession {
     }
 
     private boolean isLoadable(String name, byte[] data) {
-        return name != null && !name.isEmpty()
+        return name != null && !name.isEmpty() && name.length() <= MAX_FONT_NAME_LENGTH
                 && data != null && data.length > 0 && data.length <= maxSingleFontBytes;
     }
 
@@ -230,7 +232,11 @@ final class AssFontSession {
             byte[] data,
             boolean directToNative
     ) {
-        if (retired.get() || loadedFonts.contains(fingerprint)) return false;
+        if (retired.get()
+                || loadedFonts.size() >= MAX_LOADED_FONT_COUNT
+                || loadedFonts.contains(fingerprint)) {
+            return false;
+        }
         if (directToNative) {
             sink.addFontDirectly(name, data);
         } else {

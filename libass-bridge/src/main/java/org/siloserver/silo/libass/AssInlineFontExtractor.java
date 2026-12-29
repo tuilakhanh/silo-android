@@ -50,6 +50,7 @@ final class AssInlineFontExtractor {
             "[script info]".getBytes(StandardCharsets.US_ASCII),
             "[v4 styles]".getBytes(StandardCharsets.US_ASCII),
             "[v4+ styles]".getBytes(StandardCharsets.US_ASCII),
+            "[v4++ styles]".getBytes(StandardCharsets.US_ASCII),
             "[events]".getBytes(StandardCharsets.US_ASCII),
             "[graphics]".getBytes(StandardCharsets.US_ASCII),
             "[aegisub project garbage]".getBytes(StandardCharsets.US_ASCII),

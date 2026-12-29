@@ -1178,7 +1178,7 @@ class SiloPlayerFactory(
                 }
             }
             val replayableFactory = if (configuration.mimeType in replayableTextSubtitleMimeTypes) {
-                if (configuration.mimeType == MimeTypes.TEXT_SSA) {
+                if (configuration.mimeType == MimeTypes.TEXT_SSA && libassBridge.isRenderingSupported) {
                     ReplayableSubtitleDataSourceFactory(
                         upstreamFactory = dataSourceFactory,
                         maxBytes = minOf(MAX_ASS_SUBTITLE_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),

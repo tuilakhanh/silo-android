@@ -59,7 +59,7 @@ public final class AssOverlayRenderConfig {
             /* maxRenderPixels= */ MAX_PIXELS_720P,
             /* prerenderLookaheadUs= */ 350_000L,
             /* maxQueueBytes= */ 8L * 1024L * 1024L,
-            /* maxSingleFontBytes= */ 32 * 1024 * 1024,
+            /* maxSingleFontBytes= */ 16 * 1024 * 1024,
             /* maxOverallFontBytes= */ 64L * 1024L * 1024L,
             /* maxInlineFontBytes= */ 64L * 1024L * 1024L,
             /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
@@ -72,7 +72,7 @@ public final class AssOverlayRenderConfig {
             /* maxRenderPixels= */ MAX_PIXELS_1080P,
             /* prerenderLookaheadUs= */ 450_000L,
             /* maxQueueBytes= */ 16L * 1024L * 1024L,
-            /* maxSingleFontBytes= */ 48 * 1024 * 1024,
+            /* maxSingleFontBytes= */ 24 * 1024 * 1024,
             /* maxOverallFontBytes= */ 160L * 1024L * 1024L,
             /* maxInlineFontBytes= */ 144L * 1024L * 1024L,
             /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
@@ -98,7 +98,7 @@ public final class AssOverlayRenderConfig {
             /* maxRenderPixels= */ MAX_PIXELS_1080P,
             /* prerenderLookaheadUs= */ 500_000L,
             /* maxQueueBytes= */ 24L * 1024L * 1024L,
-            /* maxSingleFontBytes= */ 64 * 1024 * 1024,
+            /* maxSingleFontBytes= */ 48 * 1024 * 1024,
             /* maxOverallFontBytes= */ 256L * 1024L * 1024L,
             /* maxInlineFontBytes= */ 256L * 1024L * 1024L,
             /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
