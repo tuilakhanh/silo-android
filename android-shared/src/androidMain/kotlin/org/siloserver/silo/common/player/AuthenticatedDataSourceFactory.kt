@@ -635,6 +635,21 @@ internal fun normalizeSubripDataIfNeeded(raw: ByteArray): ByteArray =
     normalizeSubripPayloadIfNeeded(raw, 0, raw.size) ?: raw
 
 internal const val MAX_SUBTITLE_BYTES = 32L * 1024 * 1024
+/**
+ * Ceiling for stripped ASS/SSA script text (non-`[Fonts]` sections). Stripped
+ * scripts above 1 MiB stream to flash storage and into native libass in 128 KiB
+ * line-aligned chunks, so heavy vector-drawing / karaoke / `[Graphics]` scripts
+ * never consume ART heap.
+ */
+internal const val MAX_ASS_STRIPPED_SCRIPT_BYTES = 256L * 1024 * 1024
+/**
+ * Ceiling for sidecar ASS/SSA downloads on the wire. External ASS scripts with
+ * embedded CJK/stylized `[Fonts]` blocks routinely exceed 170 MiB; inline fonts
+ * are stream-extracted and stripped as chunks arrive so JVM heap only retains
+ * the compact script (capped at [MAX_ASS_STRIPPED_SCRIPT_BYTES]) plus one font
+ * at a time.
+ */
+internal const val MAX_ASS_SUBTITLE_BYTES = 512L * 1024 * 1024
 private const val DEFAULT_SUBRIP_READ_BUFFER_SIZE = 16 * 1024
 
 /**

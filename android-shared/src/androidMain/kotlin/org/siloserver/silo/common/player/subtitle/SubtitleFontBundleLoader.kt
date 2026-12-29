@@ -57,29 +57,30 @@ internal class SubtitleFontBundleLoader(
         return DataSource.Factory { ScriptDataSource(scripts.createDataSource(), fonts) }
     }
 
-    /** Holds back the end of [script] until [fonts] are in or have taken too long. */
+    /**
+     * Holds back the first chunk of [script] until [fonts] are in or have taken
+     * too long. [script.open] still runs in parallel with the font bundle fetch,
+     * while awaiting before the first [read] ensures streaming extractors
+     * ([StreamingAssExtractor]) never feed ASS chunks into libass before the
+     * bundle's fonts are registered.
+     */
     private inner class ScriptDataSource(
         private val script: DataSource,
         private val fonts: FontLoad,
     ) : DataSource {
         private var waiting = false
-        private var remaining = C.LENGTH_UNSET.toLong()
 
         override fun open(dataSpec: DataSpec): Long {
             setWaiting(fonts.start())
-            remaining = script.open(dataSpec)
-            return remaining
+            return script.open(dataSpec)
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            val count = script.read(buffer, offset, length)
-            if (count > 0 && remaining != C.LENGTH_UNSET.toLong()) remaining -= count
-            // The parser starts at the last byte when it knows the length.
-            if (waiting && (count == C.RESULT_END_OF_INPUT || remaining == 0L)) {
+            if (waiting) {
                 fonts.await()
                 setWaiting(false)
             }
-            return count
+            return script.read(buffer, offset, length)
         }
 
         override fun close() {

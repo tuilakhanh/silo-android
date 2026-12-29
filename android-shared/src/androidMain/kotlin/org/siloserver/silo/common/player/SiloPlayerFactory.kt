@@ -56,6 +56,7 @@ import org.siloserver.silo.common.player.audio.DelayAudioProcessor
 import org.siloserver.silo.common.player.audio.DirectPassthroughAudioOutputProvider
 import org.siloserver.silo.common.player.audio.HdmiSinkDtsSupport
 import org.siloserver.silo.common.player.audio.PassthroughSuppressingAudioSink
+import org.siloserver.silo.common.player.subtitle.AssSidecarDiskCache
 import org.siloserver.silo.common.player.subtitle.OffsetSubtitleParserFactory
 import org.siloserver.silo.common.player.subtitle.PgsSupExtractor
 import org.siloserver.silo.common.player.subtitle.SecondarySubtitleLoader
@@ -64,9 +65,14 @@ import org.siloserver.silo.common.player.subtitle.SidecarSubtitleMediaSource
 import org.siloserver.silo.common.player.subtitle.SubtitleFontBundleLoader
 import org.siloserver.silo.common.player.subtitle.SubtitleOffsetHolder
 import org.siloserver.silo.common.player.subtitle.fileUrl
+import org.siloserver.silo.common.player.subtitle.StreamingAssExtractor
 import org.siloserver.silo.common.player.subtitle.StreamingWebvttExtractor
+import org.siloserver.silo.libass.AssOverlayRenderConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import org.siloserver.silo.common.player.video.SiloMediaCodecVideoRenderer
 import org.siloserver.silo.libass.LibassBridge
@@ -256,12 +262,40 @@ class SiloPlayerFactory(
         libassBridge.fontReceiver()::addFont
     }
 
-    /** Whether the mounted subtitle is waiting for the fonts attached to its video. */
-    val loadingSubtitleFonts: Flow<Boolean> = subtitleFonts.loading
+    private val assSidecarDiskCache = AssSidecarDiskCache(
+        cacheRoot = java.io.File(context.cacheDir, "silo-ass-sidecar-cache"),
+        maxCacheBytes = when (libassBridge.renderConfig.tier()) {
+            AssOverlayRenderConfig.Tier.LOW_RAM -> AssSidecarDiskCache.LOW_RAM_MAX_CACHE_BYTES
+            AssOverlayRenderConfig.Tier.MID -> AssSidecarDiskCache.MID_RAM_MAX_CACHE_BYTES
+            AssOverlayRenderConfig.Tier.HIGH -> AssSidecarDiskCache.HIGH_RAM_MAX_CACHE_BYTES
+            null -> AssSidecarDiskCache.MID_RAM_MAX_CACHE_BYTES
+        },
+        maxSingleFontBytes = libassBridge.renderConfig.maxSingleFontBytes().toLong(),
+    )
+
+    private val activeAssSidecarLoads = MutableStateFlow(0)
+
+    private fun onAssSidecarLoadingChanged(active: Boolean) {
+        activeAssSidecarLoads.update { count ->
+            (if (active) count + 1 else count - 1).coerceAtLeast(0)
+        }
+    }
+
+    /**
+     * Whether a mounted styled subtitle is waiting on its server font bundle,
+     * downloading/extracting inline `[Fonts]` from a heavy external `.ass`
+     * sidecar, or streaming its stripped script into native libass.
+     */
+    val loadingSubtitleFonts: Flow<Boolean> = combine(
+        subtitleFonts.loading,
+        activeAssSidecarLoads.map { it > 0 }.distinctUntilChanged(),
+    ) { loadingBundle, loadingAssSidecar ->
+        loadingBundle || loadingAssSidecar
+    }.distinctUntilChanged()
 
     private val _subtitleRendererLabel = MutableStateFlow(libassBridge.activeSubtitleRendererLabel)
 
-    /** Live subtitle renderer name for the playback stats HUD (e.g. `libass (frame-synced)` or `Media3Text`). */
+    /** Live subtitle renderer name for the playback stats HUD (e.g. `libass` or `Media3Text`). */
     val subtitleRendererLabel: StateFlow<String> = _subtitleRendererLabel
 
     init {
@@ -581,6 +615,9 @@ class SiloPlayerFactory(
             hlsFactory = hlsMediaSourceFactory,
             dataSourceFactory = sidecarDataSourceFactory,
             subtitleFonts = subtitleFonts,
+            libassBridge = libassBridge,
+            assSidecarDiskCache = assSidecarDiskCache,
+            onAssSidecarLoadingChanged = ::onAssSidecarLoadingChanged,
             subtitleParserFactory = sidecarSubtitleParserFactory,
             subtitleOffsetProvider = subtitleOffsetHolder::getOffsetUs,
             loadErrorHandlingPolicy = mediaLoadErrorHandlingPolicy,
@@ -868,6 +905,11 @@ class SiloPlayerFactory(
                     } else {
                         emptyMap()
                     },
+                    subtitleCacheIdentities = if (libassBridge.isRenderingSupported) {
+                        subtitleCacheIdentities(subtitles, serverUrl)
+                    } else {
+                        emptyMap()
+                    },
                 ),
             )
 
@@ -993,6 +1035,9 @@ class SiloPlayerFactory(
         private val hlsFactory: MediaSource.Factory,
         private val dataSourceFactory: DataSource.Factory,
         private val subtitleFonts: SubtitleFontBundleLoader,
+        private val libassBridge: LibassBridge,
+        private val assSidecarDiskCache: AssSidecarDiskCache,
+        private val onAssSidecarLoadingChanged: (Boolean) -> Unit,
         private val subtitleParserFactory: SubtitleParser.Factory,
         private val subtitleOffsetProvider: () -> Long,
         private var loadErrorHandlingPolicy: LoadErrorHandlingPolicy,
@@ -1053,9 +1098,16 @@ class SiloPlayerFactory(
             // content and its embedded tracks use a local player timeline.
             // Split every sidecar explicitly so only it receives that delta.
             val sources = mutableListOf(contentSource)
-            val fontBundles = (localConfiguration.tag as? SiloMediaTransformTag)?.subtitleFontBundles.orEmpty()
+            val transformTag = localConfiguration.tag as? SiloMediaTransformTag
+            val fontBundles = transformTag?.subtitleFontBundles.orEmpty()
+            val cacheIdentities = transformTag?.subtitleCacheIdentities.orEmpty()
             subtitleConfigurations.mapTo(sources) { configuration ->
-                createSubtitleMediaSource(configuration, fontBundles[configuration.uri.toString()])
+                val uriKey = configuration.uri.toString()
+                createSubtitleMediaSource(
+                    configuration = configuration,
+                    fontBundle = fontBundles[uriKey],
+                    stableCacheIdentity = cacheIdentities[uriKey],
+                )
             }
             return FullMediaItemSource(MergingMediaSource(*sources.toTypedArray()), mediaItem)
         }
@@ -1075,6 +1127,7 @@ class SiloPlayerFactory(
         private fun createSubtitleMediaSource(
             configuration: MediaItem.SubtitleConfiguration,
             fontBundle: String?,
+            stableCacheIdentity: String?,
         ): MediaSource {
             val baseFormat = androidx.media3.common.Format.Builder()
                 .setId(configuration.id)
@@ -1118,6 +1171,26 @@ class SiloPlayerFactory(
                         ),
                     )
                 }
+                MimeTypes.TEXT_SSA -> ExtractorsFactory {
+                    val streamingSink = libassBridge.openStreamingAssSink(outputFormat)
+                    if (streamingSink != null) {
+                        arrayOf(
+                            StreamingAssExtractor(
+                                sink = streamingSink,
+                                sourceFormat = outputFormat,
+                                cueReplacementBehavior = subtitleParserFactory.getCueReplacementBehavior(outputFormat),
+                                maxBytes = minOf(MAX_ASS_STRIPPED_SCRIPT_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),
+                            ),
+                        )
+                    } else {
+                        arrayOf(
+                            SubtitleExtractor(
+                                subtitleParserFactory.create(outputFormat),
+                                outputFormat,
+                            ),
+                        )
+                    }
+                }
                 else -> ExtractorsFactory {
                     arrayOf(
                         SubtitleExtractor(
@@ -1127,11 +1200,25 @@ class SiloPlayerFactory(
                     )
                 }
             }
-            val fileDataSourceFactory = if (configuration.mimeType in replayableTextSubtitleMimeTypes) {
-                ReplayableSubtitleDataSourceFactory(dataSourceFactory)
+            val replayableFactory = if (configuration.mimeType in replayableTextSubtitleMimeTypes) {
+                if (configuration.mimeType == MimeTypes.TEXT_SSA && libassBridge.isRenderingSupported) {
+                    ReplayableSubtitleDataSourceFactory(
+                        upstreamFactory = dataSourceFactory,
+                        maxBytes = minOf(MAX_ASS_SUBTITLE_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),
+                        sidecarLoadScopeFactory = libassBridge::beginSidecarLoad,
+                        maxStrippedScriptBytes = MAX_ASS_STRIPPED_SCRIPT_BYTES,
+                        diskCache = assSidecarDiskCache,
+                        stableCacheIdentity = stableCacheIdentity,
+                        onLoadingChanged = onAssSidecarLoadingChanged,
+                        initiallySelected = false,
+                    )
+                } else {
+                    ReplayableSubtitleDataSourceFactory(dataSourceFactory, maxBytes = MAX_SUBTITLE_BYTES)
+                }
             } else {
-                dataSourceFactory
+                null
             }
+            val fileDataSourceFactory: DataSource.Factory = replayableFactory ?: dataSourceFactory
             val subtitleDataSourceFactory = if (fontBundle != null && configuration.mimeType == MimeTypes.TEXT_SSA) {
                 subtitleFonts.withFonts(fileDataSourceFactory, android.net.Uri.parse(fontBundle))
             } else {
@@ -1168,6 +1255,9 @@ class SiloPlayerFactory(
                     .setCodecs(configuration.mimeType)
                     .build(),
                 onFreshLoad = retryPolicy::startFresh,
+                onSelectionChanged = { selected -> replayableFactory?.setSelected(selected) },
+                onSourcePrepared = { replayableFactory?.prepare() },
+                onSourceReleased = { replayableFactory?.release() },
             )
         }
     }
@@ -1228,6 +1318,25 @@ internal fun subtitleFontBundles(subtitles: List<PlayerSubtitleInfo>, serverUrl:
         val bundle = row.fontBundleUrl?.takeIf { it.isNotBlank() && row.url.isNotBlank() } ?: return@mapNotNull null
         resolveSubtitleUrl(serverUrl, row.url) to resolveSubtitleUrl(serverUrl, bundle)
     }.toMap()
+
+/**
+ * Stable server-scoped track identity (`serverOrigin|serverTrackId`) per mounted
+ * sidecar URI so [AssSidecarDiskCache] survives across playback sessions even
+ * when stream URLs carry ephemeral session IDs or signed `st=` tokens.
+ */
+internal fun subtitleCacheIdentities(subtitles: List<PlayerSubtitleInfo>, serverUrl: String): Map<String, String> {
+    val parsedUri = android.net.Uri.parse(serverUrl.trim())
+    val basePath = parsedUri.encodedPath?.trimEnd('/').orEmpty()
+    val origin = httpOrigin(serverUrl)?.let { "${it.scheme}://${it.host}:${it.port}$basePath" }
+        ?: serverUrl.trimEnd('/').lowercase(java.util.Locale.US)
+    return subtitles.mapNotNull { row ->
+        if (row.url.isBlank()) return@mapNotNull null
+        val trackIdentity = row.serverTrackId?.takeIf(String::isNotBlank)
+            ?: row.downloadId?.let { "download:$it" }
+            ?: return@mapNotNull null
+        resolveSubtitleUrl(serverUrl, row.url) to "$origin|$trackIdentity"
+    }.toMap()
+}
 
 internal fun videoContainerMimeType(container: String?): String? {
     val normalized = container
