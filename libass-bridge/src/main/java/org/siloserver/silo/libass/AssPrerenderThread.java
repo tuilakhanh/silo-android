@@ -133,7 +133,6 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private final AtomicReference<UrgentRequest> pendingUrgent = new AtomicReference<>(null);
     private final AtomicReference<UrgentRequest> inFlightUrgent = new AtomicReference<>(null);
     private final AtomicReference<LateUrgentResult> lateUrgentResult = new AtomicReference<>(null);
-    private final AtomicLong contentGeneration = new AtomicLong(0L);
     private final AtomicLong urgentSequence = new AtomicLong(0L);
 
     private HandlerThread workerThread;
@@ -158,6 +157,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private int lastAppliedRenderW = 0;
     private int lastAppliedRenderH = 0;
     private boolean forceNextRenderFresh = true;
+    private long appliedWorkerGeneration = -1L;
     private AssTrack lastTrackIdentity = null;
     private SubtitleFrame lastWorkerFrame = SubtitleFrame.EMPTY;
     private volatile CountDownLatch stopLatch = new CountDownLatch(0);
@@ -204,6 +204,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         this.lastAppliedRenderW = 0;
         this.lastAppliedRenderH = 0;
         this.forceNextRenderFresh = true;
+        this.appliedWorkerGeneration = frameQueue.generation();
         this.lastTrackIdentity = null;
         this.lastWorkerFrame = SubtitleFrame.EMPTY;
         this.stopLatch = new CountDownLatch(1);
@@ -276,7 +277,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         if (pausedOrSeek && !forceFresh) {
             LateUrgentResult late = lateUrgentResult.getAndSet(null);
             if (late != null) {
-                if (late.generation == contentGeneration.get()
+                if (late.generation == frameQueue.generation()
                         && late.videoPtsUs == videoPtsUs
                         && late.assTimeMs == assTimeMs) {
                     stats.presented.incrementAndGet();
@@ -335,7 +336,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
 
         // Queue miss, tunneled clock tick, or forced fresh render: preempt lookahead with an urgent render.
         boolean wakeOnLate = pausedOrSeek && !isPlaying.getAsBoolean();
-        long requestGen = contentGeneration.get();
+        long requestGen = frameQueue.generation();
         long requestSeq = urgentSequence.incrementAndGet();
         UrgentRequest urgent = new UrgentRequest(
                 requestGen,
@@ -382,7 +383,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             inFlightUrgent.compareAndSet(urgent, null);
         }
 
-        if (stopping || contentGeneration.get() != requestGen) {
+        if (stopping || frameQueue.generation() != requestGen) {
             SubtitleFrame lateResult = urgent.result.getAndSet(null);
             if (lateResult != null) {
                 lateResult.release(deferredTextureDeleter);
@@ -456,9 +457,8 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     }
 
     private void invalidateQueue() {
-        contentGeneration.incrementAndGet();
+        frameQueue.invalidate();
         clearLateUrgentResult();
-        frameQueue.clear();
         publishQueueMetrics();
         Handler h = workerHandler;
         if (h != null && !stopping) {
@@ -488,7 +488,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
                 stopLatch.countDown();
                 return true;
             case MSG_INVALIDATE:
-                resetWorkerRenderState();
+                syncWorkerGeneration();
                 return true;
             case MSG_URGENT:
                 processUrgent();
@@ -552,12 +552,21 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         }
     }
 
+    private void syncWorkerGeneration() {
+        long currentGen = frameQueue.generation();
+        if (appliedWorkerGeneration != currentGen) {
+            resetWorkerRenderState();
+            appliedWorkerGeneration = currentGen;
+        }
+    }
+
     private void processUrgent() {
         UrgentRequest request = pendingUrgent.getAndSet(null);
         if (request == null) return;
         try {
+            syncWorkerGeneration();
             if (stopping
-                    || request.generation != contentGeneration.get()
+                    || request.generation != frameQueue.generation()
                     || (request.timedOut.get() && !request.wakeOnLateResult)) {
                 return;
             }
@@ -568,7 +577,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
                     request.surfaceHeight,
                     request.forceFresh
             );
-            if (stopping || request.generation != contentGeneration.get()) {
+            if (stopping || request.generation != frameQueue.generation()) {
                 return;
             }
             // Transfer one owned reference to the caller, unless it timed out concurrently.
@@ -580,7 +589,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
                     if (request.wakeOnLateResult
                             && !stopping
                             && !isPlaying.getAsBoolean()
-                            && request.generation == contentGeneration.get()
+                            && request.generation == frameQueue.generation()
                             && request.sequence == urgentSequence.get()
                             && onLateUrgentReady != null) {
                         LateUrgentResult previous = lateUrgentResult.getAndSet(new LateUrgentResult(
@@ -610,7 +619,8 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         if (!isPlaying.getAsBoolean() || reducedPowerMode.getAsBoolean()) return;
         if (System.nanoTime() < speculationPausedUntilNs) return;
 
-        final long burstGen = contentGeneration.get();
+        syncWorkerGeneration();
+        final long burstGen = frameQueue.generation();
         long anchor = anchorVideoPtsUs;
         int w = surfaceWidth;
         int h = surfaceHeight;
@@ -635,7 +645,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         int produced = 0;
         while (produced < MAX_LOOKAHEAD_STEPS_PER_BURST
                 && !stopping
-                && contentGeneration.get() == burstGen
+                && frameQueue.generation() == burstGen
                 && pendingUrgent.get() == null
                 && nextPtsUs <= lookaheadHorizonUs
                 && frameQueue.totalBytes() < renderConfig.maxQueueBytes()) {
@@ -643,17 +653,20 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             SubtitleFrame frame = assTimeMs < 0L
                     ? SubtitleFrame.EMPTY
                     : renderSingleFrame(nextPtsUs, assTimeMs, w, h, false);
-            if (stopping || contentGeneration.get() != burstGen) {
+            if (stopping || !frameQueue.offerIfGeneration(
+                    burstGen, nextPtsUs, assTimeMs, frame.retain(), frame.estimatedBytes)) {
                 break;
             }
 
-            frameQueue.offer(nextPtsUs, assTimeMs, frame.retain(), frame.estimatedBytes);
             stats.prerendered.incrementAndGet();
             if (halfRate) {
                 long pairedPtsUs = intervalEstimator.predictPtsUs(anchor, stepIndex + 1);
                 if (pairedPtsUs <= lookaheadHorizonUs) {
                     // Half-rate intentionally reuses one rasterized frame across two video frames.
-                    frameQueue.offer(pairedPtsUs, Long.MIN_VALUE, frame.retain(), frame.estimatedBytes);
+                    if (!frameQueue.offerIfGeneration(
+                            burstGen, pairedPtsUs, Long.MIN_VALUE, frame.retain(), frame.estimatedBytes)) {
+                        break;
+                    }
                 }
             }
             stepIndex += stepIncrement;
@@ -665,7 +678,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
 
         // If horizon still has room and we hit our per-burst cap, yield to urgent/control messages and continue.
         if (!stopping
-                && contentGeneration.get() == burstGen
+                && frameQueue.generation() == burstGen
                 && pendingUrgent.get() == null
                 && lastRequestMode == AssGlDisplayThread.RequestMode.LIVE_FRAME_SYNCED
                 && isPlaying.getAsBoolean()

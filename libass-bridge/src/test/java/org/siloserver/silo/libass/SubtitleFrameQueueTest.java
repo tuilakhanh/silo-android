@@ -1,8 +1,10 @@
 package org.siloserver.silo.libass;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -90,5 +92,33 @@ public final class SubtitleFrameQueueTest {
         // Exact assTimeMs match succeeds even with sub-millisecond PTS quantization drift.
         queue.offer(1_000_200L, 1000L, frameAt1000, 1024L);
         assertSame(frameAt1000, queue.takeMatching(1_000_000L, 12_000L, 1000L));
+    }
+
+    @Test
+    public void atomicInvalidateRejectsAndReleasesStaleGenerationOffers() {
+        List<Object> released = new ArrayList<>();
+        SubtitleFrameQueue<Object> queue = new SubtitleFrameQueue<>(released::add);
+        Object oldFrame = new Object();
+        Object staleInFlight = new Object();
+        Object freshFrame = new Object();
+
+        long gen0 = queue.generation();
+        assertTrue(queue.offerIfGeneration(gen0, 100_000L, 100L, oldFrame, 512L));
+
+        long gen1 = queue.invalidate();
+        assertEquals(gen0 + 1, gen1);
+        assertEquals(0, queue.size());
+        assertEquals(1, released.size());
+        assertSame(oldFrame, released.get(0));
+
+        // Stale worker offer from gen0 is rejected atomically and released immediately.
+        assertFalse(queue.offerIfGeneration(gen0, 142_000L, 142L, staleInFlight, 512L));
+        assertEquals(0, queue.size());
+        assertEquals(2, released.size());
+        assertSame(staleInFlight, released.get(1));
+
+        // Fresh gen1 offer succeeds.
+        assertTrue(queue.offerIfGeneration(gen1, 142_000L, 142L, freshFrame, 512L));
+        assertSame(freshFrame, queue.takeMatching(142_000L, 5_000L, 142L));
     }
 }

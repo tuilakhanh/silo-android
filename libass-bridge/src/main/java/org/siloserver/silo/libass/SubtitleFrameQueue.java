@@ -34,9 +34,43 @@ final class SubtitleFrameQueue<T> {
     private final ArrayDeque<Entry<T>> entries = new ArrayDeque<>();
     private final IdentityHashMap<T, Integer> identityCounts = new IdentityHashMap<>();
     private long uniqueBytes = 0L;
+    private long generation = 0L;
 
     SubtitleFrameQueue(Consumer<T> releaser) {
         this.releaser = releaser;
+    }
+
+    synchronized long generation() {
+        return generation;
+    }
+
+    /** Atomically advances the queue generation and releases every queued frame. */
+    synchronized long invalidate() {
+        generation++;
+        clear();
+        return generation;
+    }
+
+    /**
+     * Atomically inserts a frame only if the queue is still at
+     * {@code expectedGeneration}; otherwise releases {@code payload} via
+     * {@code releaser} and returns {@code false}.
+     */
+    synchronized boolean offerIfGeneration(
+            long expectedGeneration,
+            long ptsUs,
+            long assTimeMs,
+            T payload,
+            long payloadBytes
+    ) {
+        if (expectedGeneration != generation) {
+            if (releaser != null && payload != null) {
+                releaser.accept(payload);
+            }
+            return false;
+        }
+        offer(ptsUs, assTimeMs, payload, payloadBytes);
+        return true;
     }
 
     /**

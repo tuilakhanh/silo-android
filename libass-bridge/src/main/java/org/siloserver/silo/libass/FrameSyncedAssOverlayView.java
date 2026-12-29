@@ -468,8 +468,8 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
             }
         });
         AssGlDisplayThread[] threadHolder = new AssGlDisplayThread[1];
-        java.util.function.Supplier<AssGlDisplayThread.FrameSource> frameSourceFactory =
-                () -> new AssPrerenderThread(
+        java.util.function.Function<java.util.function.Consumer<int[]>, AssGlDisplayThread.FrameSource>
+                frameSourceFactory = textureDeleter -> new AssPrerenderThread(
                         assHandler,
                         renderConfig,
                         subtitleOffsetUs,
@@ -477,12 +477,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
                         playing::get,
                         () -> playbackSpeed,
                         reducedPowerMode::get,
-                        textureIds -> {
-                            AssGlDisplayThread active = threadHolder[0];
-                            if (active != null) {
-                                active.enqueueTextureDelete(textureIds);
-                            }
-                        },
+                        textureDeleter,
                         videoPtsUs -> {
                             AssGlDisplayThread active = threadHolder[0];
                             if (active != null) {

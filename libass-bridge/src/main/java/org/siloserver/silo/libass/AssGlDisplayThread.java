@@ -169,11 +169,12 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
     }
 
     private final Surface surface;
-    private final java.util.function.Supplier<FrameSource> frameSourceFactory;
+    private final java.util.function.Function<java.util.function.Consumer<int[]>, FrameSource> frameSourceFactory;
     private final java.util.function.LongSupplier subtitleOffsetUs;
     private final Runnable onFatalGlFailure;
     private final AtomicReference<FrameRequest> pendingRequest = new AtomicReference<>(null);
-    private final ConcurrentLinkedQueue<int[]> deferredDeleteTextures = new ConcurrentLinkedQueue<>();
+    private volatile ConcurrentLinkedQueue<int[]> deferredDeleteTextures = new ConcurrentLinkedQueue<>();
+    private volatile long eglGeneration = 0L;
     private final CountDownLatch surfaceDetachedLatch = new CountDownLatch(1);
     private final int[] queryScratch = new int[1];
     private final int[] uploadTexScratch = new int[1];
@@ -220,7 +221,7 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             float initialBrightness,
             float initialLiftScale,
             boolean initialHidden,
-            java.util.function.Supplier<FrameSource> frameSourceFactory,
+            java.util.function.Function<java.util.function.Consumer<int[]>, FrameSource> frameSourceFactory,
             java.util.function.LongSupplier subtitleOffsetUs,
             Runnable onFatalGlFailure
     ) {
@@ -297,12 +298,6 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             h.removeMessages(MSG_INVALIDATE);
             h.sendEmptyMessage(MSG_INVALIDATE);
         }
-    }
-
-    /** Enqueues GL texture IDs freed on another thread for deletion on this GL thread. */
-    void enqueueTextureDelete(int[] textureIds) {
-        if (textureIds == null || textureIds.length == 0) return;
-        deferredDeleteTextures.offer(textureIds);
     }
 
     private void requestRedrawCurrent() {
@@ -427,10 +422,18 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
 
         currentSurfaceWidth = Math.max(0, requestedSurfaceWidth);
         currentSurfaceHeight = Math.max(0, requestedSurfaceHeight);
+        long activeGen = ++eglGeneration;
+        ConcurrentLinkedQueue<int[]> genDeleteQueue = new ConcurrentLinkedQueue<>();
+        deferredDeleteTextures = genDeleteQueue;
         glReady = true;
         forceNextFresh = true;
 
-        FrameSource source = frameSourceFactory.get();
+        java.util.function.Consumer<int[]> generationScopedDeleter = textureIds -> {
+            if (textureIds != null && textureIds.length > 0 && eglGeneration == activeGen) {
+                genDeleteQueue.offer(textureIds);
+            }
+        };
+        FrameSource source = frameSourceFactory.apply(generationScopedDeleter);
         activeFrameSource = source;
         if (released) {
             source.cancelPendingWork();
@@ -686,8 +689,11 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             return;
         }
 
-        replaceLastPresented(nextFrame);
-        drawFrameAndSwap(lastPresentedFrame, request.releaseTimeNs);
+        if (drawFrameAndSwap(nextFrame, request.releaseTimeNs)) {
+            replaceLastPresented(nextFrame);
+        } else {
+            nextFrame.releaseOnGlThread();
+        }
     }
 
     private void replaceLastPresented(SubtitleFrame newFrame) {
@@ -702,7 +708,7 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         lastPresentedFrame = newFrame;
     }
 
-    private void drawFrameAndSwap(SubtitleFrame frame, long releaseTimeNs) {
+    private boolean drawFrameAndSwap(SubtitleFrame frame, long releaseTimeNs) {
         matchBufferSize(currentSurfaceWidth, currentSurfaceHeight);
         GLES20.glViewport(0, 0, currentSurfaceWidth, currentSurfaceHeight);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
@@ -764,9 +770,11 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             surfaceHasContent = true;
             lastDrawnBrightness = curBrightness;
             lastDrawnLiftScale = curLift;
-        } else {
-            surfaceHasContent = false;
+            return true;
         }
+        // Leave surfaceHasContent untouched when swapBuffers fails so a subsequent
+        // empty frame still clears any previously presented subtitle from the surface.
+        return false;
     }
 
     private int uploadAlphaBitmap(Bitmap bitmap) {
@@ -812,8 +820,9 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
 
     private void drainDeferredDeletes() {
         if (!glReady) return;
+        ConcurrentLinkedQueue<int[]> queue = deferredDeleteTextures;
         int[] ids;
-        while ((ids = deferredDeleteTextures.poll()) != null) {
+        while ((ids = queue.poll()) != null) {
             if (ids.length > 0) {
                 GLES20.glDeleteTextures(ids.length, ids, 0);
             }
@@ -854,7 +863,11 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             lastPresentedFrame.release(null);
             lastPresentedFrame = SubtitleFrame.EMPTY;
         }
-        deferredDeleteTextures.clear();
+        // Fence off late deferred texture deletes from this EGL generation before
+        // tearing down the context so recycled texture IDs in a future restart
+        // cannot be deleted by an old worker.
+        eglGeneration++;
+        deferredDeleteTextures = new ConcurrentLinkedQueue<>();
         glReady = false;
         surfaceHasContent = false;
 
