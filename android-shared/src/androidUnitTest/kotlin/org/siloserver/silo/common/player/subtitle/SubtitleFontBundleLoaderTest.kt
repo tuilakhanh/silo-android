@@ -109,4 +109,28 @@ class SubtitleFontBundleLoaderTest {
             assertEquals(listOf("script"), events)
         }
     }
+
+    @Test
+    fun fontsArriveBeforeFirstChunkOfMultiChunkStreamingScript() {
+        val multiChunkScript = DataSource.Factory {
+            ByteArrayDataSource { "[Script Info]\n[Events]\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Hi\n".toByteArray() }
+        }
+        val scripts = loader {
+            Thread.sleep(50L)
+            json("""{"name":"StreamingFont.ttf","data":"${base64(byteArrayOf(1, 2, 3, 4))}"}""")
+        }.withFonts(multiChunkScript, Uri.parse("https://silo.example/1/fonts"))
+
+        scripts.createDataSource().run {
+            open(DataSpec(Uri.parse("https://silo.example/1.ass")))
+            val chunk = ByteArray(16)
+            val firstRead = read(chunk, 0, chunk.size)
+            assertTrue(firstRead > 0)
+            events += "first_chunk"
+            while (read(chunk, 0, chunk.size) != C.RESULT_END_OF_INPUT) Unit
+            events += "eof"
+            close()
+        }
+
+        assertEquals(listOf("StreamingFont.ttf", "first_chunk", "eof"), events)
+    }
 }
