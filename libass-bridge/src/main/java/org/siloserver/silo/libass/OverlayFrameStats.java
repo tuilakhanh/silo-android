@@ -45,17 +45,21 @@ final class OverlayFrameStats {
         long hits = cacheHits.get();
         long misses = missed.get();
         long totalLookups = hits + misses;
-        int hitPct = totalLookups > 0L
-                ? (int) Math.max(0L, Math.min(100L, (hits * 100L) / totalLookups))
-                : 100;
+        String hitDisplay = totalLookups > 0L
+                ? String.format(
+                        Locale.US,
+                        "%d%%",
+                        (int) Math.max(0L, Math.min(100L, (hits * 100L) / totalLookups))
+                )
+                : "n/a";
         double queueMiB = queueBytes / (1024.0 * 1024.0);
         return String.format(
                 Locale.US,
-                "%dx%d L%d · hit %d%% · q=%d (%.1f MiB) · late=%d miss=%d",
+                "%dx%d L%d · hit %s · q=%d (%.1f MiB) · late=%d miss=%d",
                 renderWidth,
                 renderHeight,
                 level,
-                hitPct,
+                hitDisplay,
                 queueDepth,
                 queueMiB,
                 late.get(),

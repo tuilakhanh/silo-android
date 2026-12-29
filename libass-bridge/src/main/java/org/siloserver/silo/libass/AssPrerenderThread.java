@@ -139,6 +139,10 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private HandlerThread workerThread;
     private volatile Handler workerHandler;
     private volatile boolean stopping = false;
+    private final AtomicBoolean workerStopped = new AtomicBoolean(false);
+    private volatile EGLDisplay handedOffParentDisplay = EGL14.EGL_NO_DISPLAY;
+    private final AtomicReference<EGLContext> handedOffParentContext =
+            new AtomicReference<>(EGL14.EGL_NO_CONTEXT);
     private volatile int surfaceWidth = 0;
     private volatile int surfaceHeight = 0;
     private volatile long anchorVideoPtsUs = C.TIME_UNSET;
@@ -232,6 +236,11 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         mispredictionStreak = 0;
         speculationPausedUntilNs = 0L;
         invalidateQueue();
+    }
+
+    @Override
+    public void onRequestSubmitted() {
+        urgentSequence.incrementAndGet();
     }
 
     @Override
@@ -368,9 +377,15 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         try {
             if (!urgent.latch.await(URGENT_WAIT_MS, TimeUnit.MILLISECONDS)) {
                 urgent.timedOut.set(true);
-                SubtitleFrame lateResult = urgent.result.getAndSet(null);
-                if (lateResult != null) {
-                    lateResult.release(deferredTextureDeleter);
+                SubtitleFrame boundaryResult = urgent.result.getAndSet(null);
+                if (boundaryResult != null) {
+                    if (!stopping && frameQueue.generation() == requestGen) {
+                        stats.presented.incrementAndGet();
+                        stats.urgent.incrementAndGet();
+                        publishQueueMetrics();
+                        return AssGlDisplayThread.FrameLookup.of(boundaryResult);
+                    }
+                    boundaryResult.release(deferredTextureDeleter);
                 }
                 return AssGlDisplayThread.FrameLookup.UNCHANGED;
             }
@@ -450,6 +465,26 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         workerHandler = null;
         frameQueue.clear();
         return stoppedCleanly;
+    }
+
+    @Override
+    public void handOffParentContext(EGLDisplay display, EGLContext context) {
+        if (display == EGL14.EGL_NO_DISPLAY || context == EGL14.EGL_NO_CONTEXT) {
+            return;
+        }
+        handedOffParentDisplay = display;
+        handedOffParentContext.set(context);
+        if (workerStopped.get()) {
+            destroyHandedOffParentContext();
+        }
+    }
+
+    private void destroyHandedOffParentContext() {
+        EGLContext parent = handedOffParentContext.getAndSet(EGL14.EGL_NO_CONTEXT);
+        EGLDisplay display = handedOffParentDisplay;
+        if (parent != EGL14.EGL_NO_CONTEXT && display != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglDestroyContext(display, parent);
+        }
     }
 
     private void clearLateUrgentResult() {
@@ -555,12 +590,13 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         }
     }
 
-    private void syncWorkerGeneration() {
+    private long syncWorkerGeneration() {
         long currentGen = frameQueue.generation();
         if (appliedWorkerGeneration != currentGen) {
             resetWorkerRenderState();
             appliedWorkerGeneration = currentGen;
         }
+        return appliedWorkerGeneration;
     }
 
     private void processUrgent() {
@@ -622,8 +658,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         if (!isPlaying.getAsBoolean() || reducedPowerMode.getAsBoolean()) return;
         if (System.nanoTime() < speculationPausedUntilNs) return;
 
-        syncWorkerGeneration();
-        final long burstGen = frameQueue.generation();
+        final long burstGen = syncWorkerGeneration();
         long anchor = anchorVideoPtsUs;
         int w = surfaceWidth;
         int h = surfaceHeight;
@@ -816,6 +851,8 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         releaseFrameOnWorker(lastWorkerFrame);
         lastWorkerFrame = SubtitleFrame.EMPTY;
         releaseSharedGl();
+        workerStopped.set(true);
+        destroyHandedOffParentContext();
     }
 
     private void releaseSharedGl() {

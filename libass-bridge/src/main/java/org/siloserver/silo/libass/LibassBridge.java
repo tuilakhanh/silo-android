@@ -15,6 +15,7 @@ import android.widget.FrameLayout;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
 import androidx.media3.common.Tracks;
+import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.UnstableApi;
@@ -96,6 +97,7 @@ public final class LibassBridge {
      * must drive the overlay clock instead.
      */
     private volatile boolean tunnelingActive;
+    private volatile boolean hasSelectedVideoTrack = true;
     private volatile LongSupplier subtitleOffsetSupplier = () -> 0L;
     private volatile WeakReference<SubtitleView> hostRef = new WeakReference<>(null);
     private volatile WeakReference<AssSubtitleView> legacyOverlayRef = new WeakReference<>(null);
@@ -192,7 +194,10 @@ public final class LibassBridge {
         if (!frameSyncedOverlayEnabled) {
             return "libass (legacy)";
         }
-        return tunnelingActive ? "libass (tunneled-clock)" : "libass (frame-synced)";
+        if (tunnelingActive) {
+            return "libass (tunneled-clock)";
+        }
+        return hasSelectedVideoTrack ? "libass (frame-synced)" : "libass (clock-driven)";
     }
 
     /**
@@ -373,18 +378,22 @@ public final class LibassBridge {
         return new StreamingAssSink() {
             @Override
             public void feed(byte[] data, int offset, int length) {
-                if (data == null
-                        || length <= 0
-                        || !current.fontSession.isCurrentGeneration(generation)) {
+                if (data == null || length <= 0) {
                     return;
                 }
-                parser.parse(
-                        data,
-                        offset,
-                        length,
-                        SubtitleParser.OutputOptions.allCues(),
-                        NOOP_CUES_CONSUMER
-                );
+                synchronized (current.nativeHandlesLock) {
+                    if (current.isRetired()
+                            || !current.fontSession.isCurrentGeneration(generation)) {
+                        return;
+                    }
+                    parser.parse(
+                            data,
+                            offset,
+                            length,
+                            SubtitleParser.OutputOptions.allCues(),
+                            NOOP_CUES_CONSUMER
+                    );
+                }
             }
 
             @Override
@@ -394,6 +403,104 @@ public final class LibassBridge {
                 }
             }
         };
+    }
+
+    /**
+     * Captures the active handler and media generation up front before an
+     * asynchronous sidecar HTTP open begins, so slow responses from a retired
+     * media item can never inject fonts into a replacement item's session.
+     */
+    public static final class SidecarLoadScope {
+        private final ManagedHandler managed;
+        private final long generation;
+
+        private SidecarLoadScope(ManagedHandler managed, long generation) {
+            this.managed = managed;
+            this.generation = generation;
+        }
+
+        public boolean isActive() {
+            return managed != null
+                    && !managed.isRetired()
+                    && managed.fontSession.isCurrentGeneration(generation);
+        }
+
+        public FontReceiver inlineFontReceiver() {
+            if (!isActive()) {
+                return (name, data) -> false;
+            }
+            AssFontSession session = managed.fontSession;
+            return (name, data) -> {
+                if (!isActive()) {
+                    return false;
+                }
+                session.addInlineFontIfCurrent(generation, name, data);
+                return isActive();
+            };
+        }
+
+        public InlineFontStreamStripper newInlineFontStripper(
+                long maxStrippedScriptBytes,
+                OutputStream strippedSink,
+                FontReceiver cacheObserver
+        ) {
+            if (!isActive()) {
+                return null;
+            }
+            AssFontSession session = managed.fontSession;
+            boolean[] allFontsObserved = new boolean[] { true };
+            AssInlineFontExtractor.StreamingExtractor extractor =
+                    new AssInlineFontExtractor.StreamingExtractor(
+                            (name, data) -> {
+                                boolean accepted = session.addInlineFontIfCurrent(generation, name, data);
+                                // Persistent cache completeness is independent of live-session
+                                // deduplication/budgets so fonts already loaded via MKV or prior
+                                // retries are still persisted alongside the stripped script.
+                                if (cacheObserver != null) {
+                                    if (!isActive() || !cacheObserver.addFont(name, data)) {
+                                        allFontsObserved[0] = false;
+                                    }
+                                }
+                                return accepted;
+                            },
+                            session.maxSingleFontBytes(),
+                            maxStrippedScriptBytes,
+                            strippedSink
+                    );
+            return new InlineFontStreamStripper() {
+                @Override
+                public void feed(byte[] chunk, int offset, int length) throws IOException {
+                    extractor.feed(chunk, offset, length);
+                }
+
+                @Override
+                public byte[] finish() throws IOException {
+                    return extractor.finish();
+                }
+
+                @Override
+                public StripResult finishToSink() throws IOException {
+                    long written = extractor.finishToSink();
+                    boolean complete = extractor.droppedFontCount() == 0 && allFontsObserved[0];
+                    return new StripResult(
+                            written,
+                            extractor.decodedFontCount(),
+                            extractor.decodedFontBytes(),
+                            extractor.foundFontsSection(),
+                            complete
+                    );
+                }
+            };
+        }
+    }
+
+    /** Captures a {@link SidecarLoadScope} bound to the current handler and media generation. */
+    public SidecarLoadScope beginSidecarLoad() {
+        ManagedHandler current = currentHandler();
+        if (!renderingSupported || current == null || current.isRetired()) {
+            return new SidecarLoadScope(null, -1L);
+        }
+        return new SidecarLoadScope(current, current.fontSession.currentMediaGeneration());
     }
 
     /**
@@ -427,54 +534,11 @@ public final class LibassBridge {
             OutputStream strippedSink,
             FontReceiver cacheObserver
     ) {
-        ManagedHandler current = currentHandler();
-        if (!renderingSupported || current == null || current.isRetired()) return null;
-        AssFontSession session = current.fontSession;
-        long generation = session.currentMediaGeneration();
-        boolean[] allFontsObserved = new boolean[] { true };
-        AssInlineFontExtractor.StreamingExtractor extractor =
-                new AssInlineFontExtractor.StreamingExtractor(
-                        (name, data) -> {
-                            boolean accepted = session.addInlineFontIfCurrent(generation, name, data);
-                            // Persistent cache completeness is independent of live-session
-                            // deduplication/budgets so fonts already loaded via MKV or prior
-                            // retries are still persisted alongside the stripped script.
-                            if (cacheObserver != null) {
-                                if (!session.isCurrentGeneration(generation)
-                                        || !cacheObserver.addFont(name, data)) {
-                                    allFontsObserved[0] = false;
-                                }
-                            }
-                            return accepted;
-                        },
-                        session.maxSingleFontBytes(),
-                        maxStrippedScriptBytes,
-                        strippedSink
-                );
-        return new InlineFontStreamStripper() {
-            @Override
-            public void feed(byte[] chunk, int offset, int length) throws IOException {
-                extractor.feed(chunk, offset, length);
-            }
-
-            @Override
-            public byte[] finish() throws IOException {
-                return extractor.finish();
-            }
-
-            @Override
-            public StripResult finishToSink() throws IOException {
-                long written = extractor.finishToSink();
-                boolean complete = extractor.droppedFontCount() == 0 && allFontsObserved[0];
-                return new StripResult(
-                        written,
-                        extractor.decodedFontCount(),
-                        extractor.decodedFontBytes(),
-                        extractor.foundFontsSection(),
-                        complete
-                );
-            }
-        };
+        return beginSidecarLoad().newInlineFontStripper(
+                maxStrippedScriptBytes,
+                strippedSink,
+                cacheObserver
+        );
     }
 
     /**
@@ -483,16 +547,7 @@ public final class LibassBridge {
      * {@code AssHandler.pendingFonts}).
      */
     public FontReceiver inlineFontReceiver() {
-        ManagedHandler current = currentHandler();
-        if (!renderingSupported || current == null || current.isRetired()) {
-            return (name, data) -> false;
-        }
-        AssFontSession session = current.fontSession;
-        long generation = session.currentMediaGeneration();
-        return (name, data) -> {
-            session.addInlineFontIfCurrent(generation, name, data);
-            return session.currentMediaGeneration() == generation;
-        };
+        return beginSidecarLoad().inlineFontReceiver();
     }
 
     /**
@@ -540,6 +595,7 @@ public final class LibassBridge {
         activeAssListener = null;
         selectedAssFormat = null;
         tunnelingActive = false;
+        hasSelectedVideoTrack = true;
         retireOverlay();
         notifySubtitleRendererChanged();
     }
@@ -593,7 +649,7 @@ public final class LibassBridge {
                     }
                     return new InlineFontExtractingSubtitleParser(
                             parser,
-                            current.fontSession,
+                            current,
                             generation,
                             LibassBridge.this::notifySidecarScriptLoaded
                     );
@@ -691,7 +747,7 @@ public final class LibassBridge {
                         handlerSlot.acquireForRenderer(),
                         safeOffset,
                         () -> frameSyncedOverlayEnabled,
-                        () -> tunnelingActive,
+                        () -> tunnelingActive || !hasSelectedVideoTrack,
                         mediaPositionUs -> {
                             FrameSyncedAssOverlayView overlay = frameOverlayRef.get();
                             if (overlay != null) {
@@ -739,6 +795,7 @@ public final class LibassBridge {
             public void onMediaItemTransition(MediaItem mediaItem, int reason) {
                 current.recordActiveNativeHandles();
                 tunnelingActive = player.isTunnelingEnabled();
+                hasSelectedVideoTrack = true;
                 selectedAssFormat = null;
                 syncFrameOverlayTrackActive();
                 notifySubtitleRendererChanged();
@@ -748,6 +805,7 @@ public final class LibassBridge {
             public void onTracksChanged(Tracks tracks) {
                 current.recordActiveNativeHandles();
                 tunnelingActive = player.isTunnelingEnabled();
+                hasSelectedVideoTrack = hasSelectedVideoTrack(tracks);
                 Format selected = findSelectedAssFormat(tracks);
                 // AssHandler ignores a newly selected track until its script
                 // has loaded and keeps drawing the previous one, for as long as
@@ -780,19 +838,12 @@ public final class LibassBridge {
         Player.Listener postAssLifecycleListener = new Player.Listener() {
             @Override
             public void onMediaItemTransition(MediaItem mediaItem, int reason) {
-                if (mediaItem == null
-                        || reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
-                    current.fontSession.onPlaylistReplaced();
-                    // Even when no custom fonts were loaded in the previous item,
-                    // release any tracked AssRender/AssTrack handles left unfreed
-                    // by AssHandler.onMediaItemTransition() so they never pin memory.
-                    current.releaseAllTrackedHandles();
-                } else {
-                    // Multi-item playlist transition (e.g. AUTO/SEEK): release only
-                    // handles detached by AssHandler without clearing pre-buffered
-                    // fonts belonging to the incoming item.
-                    current.releaseDetachedHandles();
-                }
+                // Upstream AssHandler.onMediaItemTransition() unconditionally clears
+                // render, track, availableTracks, and pendingFonts on every transition
+                // without calling release(). Releasing every tracked handle and resetting
+                // the font session here keeps native memory and font budgets aligned.
+                current.fontSession.onPlaylistReplaced();
+                current.releaseAllTrackedHandles();
             }
 
             @Override
@@ -814,6 +865,15 @@ public final class LibassBridge {
             frameOverlay.bindPlayer(player);
         }
         notifySubtitleRendererChanged();
+    }
+
+    private static boolean hasSelectedVideoTrack(Tracks tracks) {
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() == C.TRACK_TYPE_VIDEO && group.isSelected()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Format findSelectedAssFormat(Tracks tracks) {
@@ -1390,11 +1450,15 @@ public final class LibassBridge {
         if (frameSyncedOverlayEnabled) return;
         AssSubtitleView overlay = legacyOverlayRef.get();
         ManagedHandler current = currentHandler();
-        AssRender render = (current == null || current.isRetired())
-                ? null
-                : current.handler.getRender();
-        if (overlay != null && render != null && overlay.getWidth() > 0 && overlay.getHeight() > 0) {
-            render.setFrameSize(overlay.getWidth(), overlay.getHeight());
+        if (overlay == null || current == null || current.isRetired()) return;
+        int width = overlay.getWidth();
+        int height = overlay.getHeight();
+        if (width <= 0 || height <= 0) return;
+        synchronized (current.nativeHandlesLock) {
+            AssRender render = current.handler.getRender();
+            if (render != null && !render.getReleased()) {
+                render.setFrameSize(width, height);
+            }
         }
     }
 
@@ -1684,34 +1748,6 @@ public final class LibassBridge {
             trackedTracks.clear();
         }
 
-        private void releaseDetachedHandles() {
-            synchronized (nativeHandlesLock) {
-                AssRender activeRender = handler.getRender();
-                AssTrack activeTrack = handler.getTrack();
-                java.util.Set<AssTrack> availableTracks = snapshotAvailableTracksLocked();
-                java.util.Iterator<AssRender> renderIt = trackedRenders.iterator();
-                while (renderIt.hasNext()) {
-                    AssRender render = renderIt.next();
-                    if (render != activeRender) {
-                        if (!render.getReleased()) {
-                            render.release();
-                        }
-                        renderIt.remove();
-                    }
-                }
-                java.util.Iterator<AssTrack> trackIt = trackedTracks.iterator();
-                while (trackIt.hasNext()) {
-                    AssTrack track = trackIt.next();
-                    if (track != activeTrack && !availableTracks.contains(track)) {
-                        if (!track.getReleased()) {
-                            track.release();
-                        }
-                        trackIt.remove();
-                    }
-                }
-            }
-        }
-
         boolean isRetired() {
             return fontSession.isRetired();
         }
@@ -1729,18 +1765,18 @@ public final class LibassBridge {
      */
     private static final class InlineFontExtractingSubtitleParser implements SubtitleParser {
         private final SubtitleParser delegate;
-        private final AssFontSession fontSession;
+        private final ManagedHandler managed;
         private final long mediaGeneration;
         private final Runnable onScriptParsed;
 
         private InlineFontExtractingSubtitleParser(
                 SubtitleParser delegate,
-                AssFontSession fontSession,
+                ManagedHandler managed,
                 long mediaGeneration,
                 Runnable onScriptParsed
         ) {
             this.delegate = delegate;
-            this.fontSession = fontSession;
+            this.managed = managed;
             this.mediaGeneration = mediaGeneration;
             this.onScriptParsed = onScriptParsed;
         }
@@ -1758,6 +1794,7 @@ public final class LibassBridge {
                 OutputOptions outputOptions,
                 androidx.media3.common.util.Consumer<CuesWithTiming> output
         ) {
+            AssFontSession fontSession = managed.fontSession;
             AssInlineFontExtractor.Result extracted = AssInlineFontExtractor.extract(
                     data,
                     offset,
@@ -1769,18 +1806,23 @@ public final class LibassBridge {
                     ),
                     fontSession.maxSingleFontBytes()
             );
-            if (extracted.foundFontsSection && extracted.strippedScript != null) {
-                delegate.parse(
-                        extracted.strippedScript,
-                        0,
-                        extracted.strippedScript.length,
-                        outputOptions,
-                        output
-                );
-            } else {
-                delegate.parse(data, offset, length, outputOptions, output);
+            synchronized (managed.nativeHandlesLock) {
+                if (managed.isRetired() || !fontSession.isCurrentGeneration(mediaGeneration)) {
+                    return;
+                }
+                if (extracted.foundFontsSection && extracted.strippedScript != null) {
+                    delegate.parse(
+                            extracted.strippedScript,
+                            0,
+                            extracted.strippedScript.length,
+                            outputOptions,
+                            output
+                    );
+                } else {
+                    delegate.parse(data, offset, length, outputOptions, output);
+                }
             }
-            if (onScriptParsed != null) {
+            if (onScriptParsed != null && fontSession.isCurrentGeneration(mediaGeneration)) {
                 onScriptParsed.run();
             }
         }

@@ -129,6 +129,9 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
 
         void onInvalidated();
 
+        /** Called on submission of a new frame request to supersede stale timed-out callbacks. */
+        default void onRequestSubmitted() {}
+
         FrameLookup acquireFrame(
                 long videoPtsUs,
                 long assTimeMs,
@@ -152,6 +155,13 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
          * terminating a live shared {@link EGLDisplay}.
          */
         boolean onGlTearingDown();
+
+        /**
+         * Transfers ownership of the parent display {@link EGLContext} to the
+         * worker when teardown timed out so it is destroyed once the worker
+         * exits instead of leaking.
+         */
+        default void handOffParentContext(EGLDisplay display, EGLContext context) {}
     }
 
     private static final class FrameRequest {
@@ -252,6 +262,10 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         if (released) return;
         Handler h = handler;
         if (h == null) return;
+        FrameSource source = activeFrameSource;
+        if (source != null) {
+            source.onRequestSubmitted();
+        }
         RequestMode resolvedMode = mode != null ? mode : RequestMode.PAUSED_OR_SEEK;
         FrameRequest next = new FrameRequest(videoPtsUs, releaseTimeNs, forceFresh, resolvedMode);
         FrameRequest prev = pendingRequest.getAndUpdate(existing -> {
@@ -689,10 +703,16 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             return;
         }
 
-        if (drawFrameAndSwap(nextFrame, request.releaseTimeNs)) {
-            replaceLastPresented(nextFrame);
-        } else {
-            nextFrame.releaseOnGlThread();
+        boolean transferred = false;
+        try {
+            if (drawFrameAndSwap(nextFrame, request.releaseTimeNs)) {
+                replaceLastPresented(nextFrame);
+                transferred = true;
+            }
+        } finally {
+            if (!transferred) {
+                nextFrame.releaseOnGlThread();
+            }
         }
     }
 
@@ -902,9 +922,12 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                     EGL14.eglTerminate(eglDisplay);
                 } else {
                     // Worker timed out while still potentially using the shared context.
-                    // Avoid destroying the shared context/display underneath it to prevent
-                    // a native use-after-free crash.
-                    Log.w(TAG, "Skipping shared EGLContext/EGLDisplay teardown after worker timeout");
+                    // Hand ownership of the parent EGLContext to the worker so it is
+                    // destroyed once the worker exits instead of leaking or causing UAF.
+                    Log.w(TAG, "Handing off parent EGLContext teardown after worker timeout");
+                    if (source != null && eglContext != EGL14.EGL_NO_CONTEXT) {
+                        source.handOffParentContext(eglDisplay, eglContext);
+                    }
                     eglContext = EGL14.EGL_NO_CONTEXT;
                 }
                 eglInitialized = false;
