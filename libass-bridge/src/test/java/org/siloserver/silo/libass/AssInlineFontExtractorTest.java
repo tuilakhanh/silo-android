@@ -264,4 +264,51 @@ public final class AssInlineFontExtractorTest {
         assertFalse(stripped.contains("[Fonts]"));
         assertFalse(stripped.contains("fontname:"));
     }
+
+    @Test
+    public void streamingExtractorSinkModeHandlesLargeStrippedLinesAndExactFontBytes() throws Exception {
+        byte[] font = new byte[4096];
+        for (int i = 0; i < font.length; i++) {
+            font[i] = (byte) (i * 31 + 7);
+        }
+        StringBuilder hugeDrawing = new StringBuilder();
+        hugeDrawing.append("Dialogue: 0,0:00:01.00,0:00:02.00,Sign,,0,0,0,,{\\p1}");
+        for (int i = 0; i < 8000; i++) {
+            hugeDrawing.append("m 0 0 l 10 10 ");
+        }
+        String script = "[Script Info]\r\n"
+                + "[Fonts]\r\n"
+                + "fontname: Large_0.ttf\r\n"
+                + uuencodeAss(font, 80) + "\r\n"
+                + "[Events]\r\n"
+                + hugeDrawing + "\r\n";
+        byte[] raw = script.getBytes(StandardCharsets.UTF_8);
+
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        List<byte[]> decodedFonts = new ArrayList<>();
+        AssInlineFontExtractor.StreamingExtractor streamer =
+                new AssInlineFontExtractor.StreamingExtractor(
+                        (name, data) -> {
+                            decodedFonts.add(data);
+                            return true;
+                        },
+                        AssFontSession.MAX_SINGLE_FONT_BYTES,
+                        10L * 1024L * 1024L,
+                        sink
+                );
+
+        for (int pos = 0; pos < raw.length; pos += 4096) {
+            streamer.feed(raw, pos, Math.min(4096, raw.length - pos));
+        }
+        long written = streamer.finishToSink();
+
+        assertEquals(sink.size(), written);
+        assertEquals(1, streamer.decodedFontCount());
+        assertEquals(font.length, streamer.decodedFontBytes());
+        assertArrayEquals(font, decodedFonts.get(0));
+        String stripped = new String(sink.toByteArray(), StandardCharsets.UTF_8);
+        assertTrue(stripped.contains("[Events]"));
+        assertTrue(stripped.contains(hugeDrawing.toString()));
+        assertFalse(stripped.contains("[Fonts]"));
+    }
 }

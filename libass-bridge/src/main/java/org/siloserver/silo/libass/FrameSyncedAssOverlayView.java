@@ -62,6 +62,13 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private boolean pollingBufferedPosition = false;
     private volatile long lastPipDispatchNs = 0L;
     private volatile boolean seekPendingFrame = false;
+    private final AtomicBoolean scriptLoadedPending = new AtomicBoolean(false);
+    private final Runnable scriptLoadedRunnable = () -> {
+        scriptLoadedPending.set(false);
+        if (!detached) {
+            invalidateAndRedrawCurrentPosition();
+        }
+    };
 
     private final Runnable bufferedPositionPoller = new Runnable() {
         @Override
@@ -303,11 +310,15 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         if (thread != null) {
             thread.invalidateContent();
         }
-        post(this::invalidateAndRedrawCurrentPosition);
+        if (!detached && scriptLoadedPending.compareAndSet(false, true)) {
+            post(scriptLoadedRunnable);
+        }
     }
 
     void releaseOverlay() {
         detached = true;
+        scriptLoadedPending.set(false);
+        removeCallbacks(scriptLoadedRunnable);
         unbindPlayer();
         stopDisplayThread();
     }
@@ -319,9 +330,19 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         AssOverlayRenderConfig.RenderSize capped = renderConfig.computeRenderSize(w, h);
         if (capped.width > 0 && capped.height > 0
                 && (capped.width != fixedSurfaceWidth || capped.height != fixedSurfaceHeight)) {
-            fixedSurfaceWidth = capped.width;
-            fixedSurfaceHeight = capped.height;
-            getHolder().setFixedSize(capped.width, capped.height);
+            int targetW = capped.width;
+            int targetH = capped.height;
+            fixedSurfaceWidth = targetW;
+            fixedSurfaceHeight = targetH;
+            if (isInLayout()) {
+                post(() -> {
+                    if (!detached && fixedSurfaceWidth == targetW && fixedSurfaceHeight == targetH) {
+                        getHolder().setFixedSize(targetW, targetH);
+                    }
+                });
+            } else {
+                getHolder().setFixedSize(targetW, targetH);
+            }
         }
     }
 

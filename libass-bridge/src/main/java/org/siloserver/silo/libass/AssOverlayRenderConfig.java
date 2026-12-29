@@ -78,6 +78,19 @@ public final class AssOverlayRenderConfig {
             /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
     );
 
+    private static final AssOverlayRenderConfig HIGH_STANDARD_HEAP_CONFIG = new AssOverlayRenderConfig(
+            Tier.HIGH,
+            /* glyphCacheLimit= */ 10_000,
+            /* cacheSizeMb= */ 128,
+            /* maxRenderPixels= */ MAX_PIXELS_1080P,
+            /* prerenderLookaheadUs= */ 500_000L,
+            /* maxQueueBytes= */ 24L * 1024L * 1024L,
+            /* maxSingleFontBytes= */ 32 * 1024 * 1024,
+            /* maxOverallFontBytes= */ 256L * 1024L * 1024L,
+            /* maxInlineFontBytes= */ 256L * 1024L * 1024L,
+            /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
+    );
+
     private static final AssOverlayRenderConfig HIGH_CONFIG = new AssOverlayRenderConfig(
             Tier.HIGH,
             /* glyphCacheLimit= */ 10_000,
@@ -168,11 +181,21 @@ public final class AssOverlayRenderConfig {
                 || (heapLimitMb > 0 && heapLimitMb <= LOW_RAM_HEAP_MB_CEILING)) {
             return LOW_RAM_CONFIG;
         }
-        if ((totalRamBytes > 0L && totalRamBytes < MID_RAM_TOTAL_BYTES_CEILING)
-                || (heapLimitMb > 0 && heapLimitMb <= MID_RAM_HEAP_MB_CEILING)) {
-            return MID_CONFIG;
+        // Native libass bitmap caches and font payloads live in native C++ memory
+        // rather than the Java ART heap. Modern 6-16 GiB Android phones still
+        // report a standard 256 MiB ART heap class without largeHeap, so prefer
+        // total physical RAM when known to distinguish MID vs HIGH, while
+        // keeping single-font Java decode arrays capped at 32 MiB on standard
+        // <= 384 MiB ART heaps.
+        if (totalRamBytes > 0L) {
+            if (totalRamBytes < MID_RAM_TOTAL_BYTES_CEILING) {
+                return MID_CONFIG;
+            }
+            return (heapLimitMb > 0 && heapLimitMb <= MID_RAM_HEAP_MB_CEILING)
+                    ? HIGH_STANDARD_HEAP_CONFIG
+                    : HIGH_CONFIG;
         }
-        if (totalRamBytes <= 0L && heapLimitMb <= 0) {
+        if (heapLimitMb <= 0 || heapLimitMb <= MID_RAM_HEAP_MB_CEILING) {
             return MID_CONFIG;
         }
         return HIGH_CONFIG;

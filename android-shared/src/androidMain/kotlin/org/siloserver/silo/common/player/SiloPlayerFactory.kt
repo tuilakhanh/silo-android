@@ -65,7 +65,9 @@ import org.siloserver.silo.common.player.subtitle.SidecarSubtitleMediaSource
 import org.siloserver.silo.common.player.subtitle.SubtitleFontBundleLoader
 import org.siloserver.silo.common.player.subtitle.SubtitleOffsetHolder
 import org.siloserver.silo.common.player.subtitle.fileUrl
+import org.siloserver.silo.common.player.subtitle.StreamingAssExtractor
 import org.siloserver.silo.common.player.subtitle.StreamingWebvttExtractor
+import org.siloserver.silo.libass.AssOverlayRenderConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -259,6 +261,12 @@ class SiloPlayerFactory(
 
     private val assSidecarDiskCache = AssSidecarDiskCache(
         cacheRoot = java.io.File(context.cacheDir, "silo-ass-sidecar-cache"),
+        maxCacheBytes = when (libassBridge.renderConfig.tier()) {
+            AssOverlayRenderConfig.Tier.LOW_RAM -> AssSidecarDiskCache.LOW_RAM_MAX_CACHE_BYTES
+            AssOverlayRenderConfig.Tier.MID -> AssSidecarDiskCache.MID_RAM_MAX_CACHE_BYTES
+            AssOverlayRenderConfig.Tier.HIGH -> AssSidecarDiskCache.HIGH_RAM_MAX_CACHE_BYTES
+            null -> AssSidecarDiskCache.MID_RAM_MAX_CACHE_BYTES
+        },
     )
 
     /** Whether the mounted subtitle is waiting for the fonts attached to its video. */
@@ -1127,6 +1135,26 @@ class SiloPlayerFactory(
                         ),
                     )
                 }
+                MimeTypes.TEXT_SSA -> ExtractorsFactory {
+                    val streamingSink = libassBridge.openStreamingAssSink(outputFormat)
+                    if (streamingSink != null) {
+                        arrayOf(
+                            StreamingAssExtractor(
+                                sink = streamingSink,
+                                sourceFormat = outputFormat,
+                                cueReplacementBehavior = subtitleParserFactory.getCueReplacementBehavior(outputFormat),
+                                maxBytes = minOf(MAX_ASS_STRIPPED_SCRIPT_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),
+                            ),
+                        )
+                    } else {
+                        arrayOf(
+                            SubtitleExtractor(
+                                subtitleParserFactory.create(outputFormat),
+                                outputFormat,
+                            ),
+                        )
+                    }
+                }
                 else -> ExtractorsFactory {
                     arrayOf(
                         SubtitleExtractor(
@@ -1141,8 +1169,12 @@ class SiloPlayerFactory(
                     ReplayableSubtitleDataSourceFactory(
                         upstreamFactory = dataSourceFactory,
                         maxBytes = minOf(MAX_ASS_SUBTITLE_BYTES, libassBridge.renderConfig.maxAssSidecarBytes()),
-                        inlineFontStripperFactory = { cacheObserver ->
-                            libassBridge.newInlineFontStripper(MAX_ASS_STRIPPED_SCRIPT_BYTES, cacheObserver)
+                        inlineFontStripperFactory = { strippedSink, cacheObserver ->
+                            libassBridge.newInlineFontStripper(
+                                MAX_ASS_STRIPPED_SCRIPT_BYTES,
+                                strippedSink,
+                                cacheObserver,
+                            )
                         },
                         diskCache = assSidecarDiskCache,
                         cachedFontReceiverFactory = libassBridge::inlineFontReceiver,

@@ -8,8 +8,14 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
+import java.io.RandomAccessFile
 import org.siloserver.silo.common.io.checkedLimitedByteCount
 import org.siloserver.silo.common.player.subtitle.AssSidecarDiskCache
 import org.siloserver.silo.libass.LibassBridge
@@ -27,6 +33,10 @@ import org.siloserver.silo.libass.LibassBridge
  * makes the first request atomic from Media3's perspective and lets every
  * subsequent extractor open read the same immutable bytes without HTTP.
  *
+ * Large ASS/SSA scripts (> 1 MiB stripped) and disk-cached ASS sidecars replay
+ * directly from flash storage via [RandomAccessFile] so they never allocate
+ * multi-megabyte contiguous arrays on the Java ART heap.
+ *
  * A factory instance belongs to one subtitle child source, so its cache cannot
  * leak between tracks, sessions, or media mounts.
  */
@@ -34,7 +44,7 @@ import org.siloserver.silo.libass.LibassBridge
 internal class ReplayableSubtitleDataSourceFactory(
     private val upstreamFactory: DataSource.Factory,
     private val maxBytes: Long = MAX_SUBTITLE_BYTES,
-    private val inlineFontStripperFactory: ((LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)? = null,
+    private val inlineFontStripperFactory: ((OutputStream, LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)? = null,
     private val diskCache: AssSidecarDiskCache? = null,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)? = null,
 ) : DataSource.Factory {
@@ -50,11 +60,31 @@ internal class ReplayableSubtitleDataSourceFactory(
     )
 }
 
+private sealed interface ReplayPayload {
+    val length: Long
+
+    fun releaseOwnedResources() = Unit
+
+    class InMemory(val bytes: ByteArray) : ReplayPayload {
+        override val length: Long get() = bytes.size.toLong()
+    }
+
+    class OnDisk(
+        val file: File,
+        override val length: Long,
+        private val onRelease: (() -> Unit)? = null,
+    ) : ReplayPayload {
+        override fun releaseOwnedResources() {
+            onRelease?.invoke()
+        }
+    }
+}
+
 private data class ReplayableSubtitleEntry(
     val requestedUri: Uri,
     val resolvedUri: Uri,
     val responseHeaders: Map<String, List<String>>,
-    val data: ByteArray,
+    val payload: ReplayPayload,
 )
 
 private class ReplayableSubtitleCache {
@@ -66,13 +96,14 @@ private class ReplayableSubtitleDataSource(
     private val upstream: DataSource,
     private val cache: ReplayableSubtitleCache,
     private val maxBytes: Long,
-    private val inlineFontStripperFactory: ((LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)?,
+    private val inlineFontStripperFactory: ((OutputStream, LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)?,
     private val diskCache: AssSidecarDiskCache?,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)?,
 ) : DataSource {
     private var replay: ReplayableSubtitleEntry? = null
-    private var replayPosition = 0
-    private var replayLimit = 0
+    private var replayDiskFile: RandomAccessFile? = null
+    private var replayPosition = 0L
+    private var replayLimit = 0L
     private var upstreamOpen = false
 
     override fun addTransferListener(transferListener: TransferListener) {
@@ -82,9 +113,21 @@ private class ReplayableSubtitleDataSource(
     override fun open(dataSpec: DataSpec): Long {
         close()
 
-        synchronized(cache) { cache.entry }
+        val existing = synchronized(cache) { cache.entry }
             ?.takeIf { it.requestedUri == dataSpec.uri }
-            ?.let { return openReplay(it, dataSpec) }
+        if (existing != null) {
+            try {
+                return openReplay(existing, dataSpec)
+            } catch (_: FileNotFoundException) {
+                // Disk cache file was purged between opens; drop stale entry and re-fetch.
+                synchronized(cache) {
+                    if (cache.entry === existing) {
+                        cache.entry = null
+                    }
+                }
+                existing.payload.releaseOwnedResources()
+            }
+        }
 
         if (!dataSpec.isWholeResourceFromStart()) {
             val length = upstream.open(dataSpec)
@@ -97,7 +140,7 @@ private class ReplayableSubtitleDataSource(
         upstreamOpen = true
         val resolvedUri = upstream.uri ?: dataSpec.uri
         val responseHeaders = upstream.responseHeaders
-        val bytes = try {
+        val payload = try {
             if (declaredLength >= 0L) {
                 checkedLimitedByteCount(
                     currentBytes = 0L,
@@ -120,36 +163,13 @@ private class ReplayableSubtitleDataSource(
                 val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
                 Log.i(
                     SUBTITLE_LOAD_TAG,
-                    "ASS disk cache HIT: skipped ${declaredLength / (1024 * 1024)} MiB wire download, " +
+                    "ASS disk cache HIT: skipped ${declaredLength / (1024 * 1024)} MiB body download, " +
                         "loaded ${cachedHit.fontCount} fonts (${cachedHit.fontBytes / (1024 * 1024)} MiB) + " +
-                        "${cachedHit.strippedScript.size / 1024} KiB script in ${elapsedMs}ms",
+                        "${formatScriptSize(cachedHit.scriptBytes)} script in ${elapsedMs}ms",
                 )
-                cachedHit.strippedScript
+                ReplayPayload.OnDisk(cachedHit.scriptFile, cachedHit.scriptBytes)
             } else {
-                val writer = diskCache?.beginWrite(resolvedUri, responseHeaders, declaredLength)
-                try {
-                    val result = readAllFromUpstream(writer)
-                    writer?.commit(result.strippedBytes, result.wireBytes)
-                    if (inlineFontStripperFactory != null && result.wireBytes >= 4L * 1024L * 1024L) {
-                        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                        Log.i(
-                            SUBTITLE_LOAD_TAG,
-                            "ASS stream loaded: ${result.wireBytes / (1024 * 1024)} MiB wire -> " +
-                                "${result.strippedBytes.size / 1024} KiB script in ${elapsedMs}ms",
-                        )
-                    }
-                    result.strippedBytes
-                } catch (error: Throwable) {
-                    writer?.abort()
-                    if (inlineFontStripperFactory != null) {
-                        Log.w(
-                            SUBTITLE_LOAD_TAG,
-                            "ASS sidecar load failed (declaredLength=$declaredLength, maxBytes=$maxBytes)",
-                            error,
-                        )
-                    }
-                    throw error
-                }
+                loadFromUpstream(resolvedUri, responseHeaders, declaredLength, startNs)
             }
         } finally {
             upstream.close()
@@ -159,28 +179,49 @@ private class ReplayableSubtitleDataSource(
             requestedUri = dataSpec.uri,
             resolvedUri = resolvedUri,
             responseHeaders = responseHeaders,
-            data = bytes,
+            payload = payload,
         )
-        synchronized(cache) {
-            val published = cache.entry
-                ?.takeIf { it.requestedUri == dataSpec.uri }
-                ?: entry.also { cache.entry = it }
-            return openReplay(published, dataSpec)
+        var discardedPayload: ReplayPayload? = null
+        val published = synchronized(cache) {
+            val current = cache.entry
+            if (current != null && current.requestedUri == dataSpec.uri) {
+                discardedPayload = entry.payload
+                current
+            } else {
+                discardedPayload = current?.payload
+                cache.entry = entry
+                entry
+            }
         }
+        discardedPayload?.releaseOwnedResources()
+        return openReplay(published, dataSpec)
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         val entry = replay ?: return upstream.read(buffer, offset, length)
         if (replayPosition >= replayLimit) return C.RESULT_END_OF_INPUT
-        val count = minOf(length, replayLimit - replayPosition)
-        entry.data.copyInto(
-            destination = buffer,
-            destinationOffset = offset,
-            startIndex = replayPosition,
-            endIndex = replayPosition + count,
-        )
-        replayPosition += count
-        return count
+        val count = minOf(length.toLong(), replayLimit - replayPosition).toInt()
+        if (count <= 0) return 0
+        return when (val payload = entry.payload) {
+            is ReplayPayload.InMemory -> {
+                val pos = replayPosition.toInt()
+                payload.bytes.copyInto(
+                    destination = buffer,
+                    destinationOffset = offset,
+                    startIndex = pos,
+                    endIndex = pos + count,
+                )
+                replayPosition += count
+                count
+            }
+            is ReplayPayload.OnDisk -> {
+                val raf = replayDiskFile ?: return C.RESULT_END_OF_INPUT
+                val bytesRead = raf.read(buffer, offset, count)
+                if (bytesRead == -1) return C.RESULT_END_OF_INPUT
+                replayPosition += bytesRead
+                bytesRead
+            }
+        }
     }
 
     override fun getUri(): Uri? = replay?.resolvedUri ?: upstream.uri
@@ -191,44 +232,187 @@ private class ReplayableSubtitleDataSource(
     override fun close() {
         if (upstreamOpen) upstream.close()
         upstreamOpen = false
+        val raf = replayDiskFile
+        replayDiskFile = null
+        if (raf != null) {
+            try {
+                raf.close()
+            } catch (_: IOException) {
+            }
+        }
         replay = null
-        replayPosition = 0
-        replayLimit = 0
+        replayPosition = 0L
+        replayLimit = 0L
     }
 
     private fun openReplay(entry: ReplayableSubtitleEntry, dataSpec: DataSpec): Long {
+        val totalLength = entry.payload.length
         val position = dataSpec.position
-        if (position < 0L || position > entry.data.size.toLong()) {
+        if (position < 0L || position > totalLength) {
             throw IOException(
-                "Subtitle replay position $position is outside ${entry.data.size} bytes",
+                "Subtitle replay position $position is outside $totalLength bytes",
             )
         }
         val requestedLength = dataSpec.length
-        val available = entry.data.size.toLong() - position
+        val available = totalLength - position
         val exposedLength = if (requestedLength == C.LENGTH_UNSET.toLong()) {
             available
         } else {
             minOf(available, requestedLength)
         }
+        if (entry.payload is ReplayPayload.OnDisk) {
+            val raf = RandomAccessFile(entry.payload.file, "r")
+            try {
+                if (position > 0L) {
+                    raf.seek(position)
+                }
+                replayDiskFile = raf
+            } catch (error: Throwable) {
+                try {
+                    raf.close()
+                } catch (_: IOException) {
+                }
+                throw error
+            }
+        }
         replay = entry
-        replayPosition = position.toInt()
-        replayLimit = (position + exposedLength).toInt()
+        replayPosition = position
+        replayLimit = position + exposedLength
         return exposedLength
     }
 
-    private data class ReadResult(val strippedBytes: ByteArray, val wireBytes: Long)
+    private fun loadFromUpstream(
+        resolvedUri: Uri,
+        responseHeaders: Map<String, List<String>>,
+        declaredLength: Long,
+        startNs: Long,
+    ): ReplayPayload {
+        if (inlineFontStripperFactory == null) {
+            return ReplayPayload.InMemory(readPlainUpstreamBytes())
+        }
 
-    private fun readAllFromUpstream(cacheWriter: AssSidecarDiskCache.Writer?): ReadResult {
-        val observer = cacheWriter?.let { writer ->
-            LibassBridge.FontReceiver { name, data ->
-                writer.onFontDecoded(name, data)
-                true
+        var writer = diskCache?.beginWrite(resolvedUri, responseHeaders, declaredLength)
+        var spillingSink: SpillingScriptOutputStream? = null
+        var scriptOut: OutputStream? = null
+        val releaseSpill: (File) -> Unit = { file ->
+            if (diskCache != null) {
+                diskCache.releaseSpillFile(file)
+            } else {
+                try {
+                    file.delete()
+                } catch (_: Throwable) {
+                }
             }
         }
-        val stripper = inlineFontStripperFactory?.invoke(observer)
-        val out = if (stripper == null) ByteArrayOutputStream() else null
-        val bufferSize = if (stripper != null) ASS_SUBTITLE_READ_BUFFER_SIZE else DEFAULT_SUBTITLE_READ_BUFFER_SIZE
-        val buffer = ByteArray(bufferSize)
+        return try {
+            val observer = writer?.let { w ->
+                LibassBridge.FontReceiver { name, data ->
+                    w.onFontDecoded(name, data)
+                    true
+                }
+            }
+            scriptOut = if (writer != null) {
+                writer.openScriptOutputStream()
+            } else {
+                newSpillingSink(releaseSpill).also { spillingSink = it }
+            }
+
+            val stripper = inlineFontStripperFactory.invoke(scriptOut, observer)
+            if (stripper == null && writer != null) {
+                // Never stage or commit an unstripped ASS file (still containing [Fonts])
+                // into the persistent stripped-script disk cache.
+                closeQuietly(scriptOut)
+                writer.abort()
+                writer = null
+                scriptOut = newSpillingSink(releaseSpill).also { spillingSink = it }
+            }
+
+            val activeOut = scriptOut
+            val buffer = ByteArray(ASS_SUBTITLE_READ_BUFFER_SIZE)
+            var totalWire = 0L
+            while (true) {
+                val read = upstream.read(buffer, 0, buffer.size)
+                if (read == C.RESULT_END_OF_INPUT) break
+                if (read > 0) {
+                    totalWire = checkedLimitedByteCount(
+                        currentBytes = totalWire,
+                        additionalBytes = read.toLong(),
+                        maxBytes = maxBytes,
+                        limitName = "subtitle",
+                    )
+                    if (stripper != null) {
+                        stripper.feed(buffer, 0, read)
+                    } else {
+                        activeOut.write(buffer, 0, read)
+                    }
+                }
+            }
+
+            val stripResult = if (stripper != null) {
+                stripper.finishToSink()
+            } else {
+                activeOut.flush()
+                null
+            }
+            val strippedBytes = stripResult?.strippedBytes ?: totalWire
+            activeOut.close()
+            scriptOut = null
+
+            val activeWriter = writer
+            val payload = if (activeWriter != null && stripResult != null) {
+                when (val committed = activeWriter.finish(strippedBytes, totalWire, SPILL_TO_DISK_THRESHOLD_BYTES)) {
+                    is AssSidecarDiskCache.CommitResult.CachedOnDisk ->
+                        ReplayPayload.OnDisk(committed.file, committed.length)
+                    is AssSidecarDiskCache.CommitResult.TempOnDisk ->
+                        ReplayPayload.OnDisk(committed.file, committed.length) {
+                            releaseSpill(committed.file)
+                        }
+                    is AssSidecarDiskCache.CommitResult.SmallInMemory ->
+                        ReplayPayload.InMemory(committed.bytes)
+                }
+            } else {
+                activeWriter?.abort()
+                spillingSink!!.toReplayPayload()
+            }
+
+            if (totalWire >= LOG_ASS_WIRE_THRESHOLD_BYTES || strippedBytes >= SPILL_TO_DISK_THRESHOLD_BYTES) {
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                val backing = if (payload is ReplayPayload.OnDisk) "disk" else "memory"
+                val fontsSummary = stripResult?.let {
+                    "${it.decodedFontCount} fonts (${it.decodedFontBytes / (1024 * 1024)} MiB) + "
+                }.orEmpty()
+                Log.i(
+                    SUBTITLE_LOAD_TAG,
+                    "ASS stream loaded: ${totalWire / (1024 * 1024)} MiB wire -> " +
+                        "$fontsSummary${formatScriptSize(strippedBytes)} script ($backing) in ${elapsedMs}ms",
+                )
+            }
+            payload
+        } catch (error: Throwable) {
+            closeQuietly(scriptOut)
+            writer?.abort()
+            spillingSink?.abort()
+            Log.w(
+                SUBTITLE_LOAD_TAG,
+                "ASS sidecar load failed (declaredLength=$declaredLength, maxBytes=$maxBytes)",
+                error,
+            )
+            throw error
+        }
+    }
+
+    private fun newSpillingSink(releaseSpill: (File) -> Unit): SpillingScriptOutputStream =
+        SpillingScriptOutputStream(
+            thresholdBytes = SPILL_TO_DISK_THRESHOLD_BYTES,
+            createSpillFile = {
+                diskCache?.createSpillFile() ?: File.createTempFile("silo-ass-spill-", ".ass")
+            },
+            releaseSpillFile = releaseSpill,
+        )
+
+    private fun readPlainUpstreamBytes(): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_SUBTITLE_READ_BUFFER_SIZE)
         var total = 0L
         while (true) {
             val read = upstream.read(buffer, 0, buffer.size)
@@ -240,17 +424,124 @@ private class ReplayableSubtitleDataSource(
                     maxBytes = maxBytes,
                     limitName = "subtitle",
                 )
-                if (stripper != null) {
-                    stripper.feed(buffer, 0, read)
-                } else {
-                    out!!.write(buffer, 0, read)
-                }
+                out.write(buffer, 0, read)
             }
         }
-        val bytes = stripper?.finish() ?: out!!.toByteArray()
-        return ReadResult(strippedBytes = bytes, wireBytes = total)
+        return out.toByteArray()
+    }
+
+    private fun closeQuietly(stream: OutputStream?) {
+        if (stream == null) return
+        try {
+            stream.close()
+        } catch (_: IOException) {
+        }
     }
 }
+
+/**
+ * Keeps small stripped ASS scripts in memory (`<= thresholdBytes`) to avoid
+ * disk I/O for ordinary subtitles, and transparently spills to a temporary file
+ * on disk the moment a large script crosses the threshold.
+ */
+private class SpillingScriptOutputStream(
+    private val thresholdBytes: Long,
+    private val createSpillFile: () -> File,
+    private val releaseSpillFile: (File) -> Unit,
+) : OutputStream() {
+    private var memory: ByteArrayOutputStream? = ByteArrayOutputStream(32 * 1024)
+    private var spillFile: File? = null
+    private var fileOut: OutputStream? = null
+    private var totalWritten = 0L
+
+    override fun write(b: Int) {
+        ensureCapacity(1)
+        val out = fileOut
+        if (out != null) {
+            out.write(b)
+        } else {
+            memory!!.write(b)
+        }
+        totalWritten++
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (len <= 0) return
+        ensureCapacity(len)
+        val out = fileOut
+        if (out != null) {
+            out.write(b, off, len)
+        } else {
+            memory!!.write(b, off, len)
+        }
+        totalWritten += len
+    }
+
+    override fun flush() {
+        fileOut?.flush()
+    }
+
+    override fun close() {
+        val out = fileOut ?: return
+        fileOut = null
+        out.close()
+    }
+
+    fun toReplayPayload(): ReplayPayload {
+        val spilled = spillFile
+        if (spilled != null) {
+            return ReplayPayload.OnDisk(spilled, totalWritten) {
+                releaseSpillFile(spilled)
+            }
+        }
+        val bytes = memory?.toByteArray() ?: ByteArray(0)
+        memory = null
+        return ReplayPayload.InMemory(bytes)
+    }
+
+    fun abort() {
+        try {
+            close()
+        } catch (_: IOException) {
+        }
+        memory = null
+        spillFile?.let(releaseSpillFile)
+        spillFile = null
+    }
+
+    private fun ensureCapacity(additional: Int) {
+        if (fileOut != null) return
+        if (totalWritten + additional <= thresholdBytes) return
+        val file = createSpillFile()
+        var out: OutputStream? = null
+        try {
+            out = BufferedOutputStream(FileOutputStream(file), SPILL_STREAM_BUFFER_BYTES)
+            val existing = memory
+            if (existing != null && existing.size() > 0) {
+                existing.writeTo(out)
+            }
+            memory = null
+            spillFile = file
+            fileOut = out
+        } catch (error: Throwable) {
+            if (out != null) {
+                try {
+                    out.close()
+                } catch (_: IOException) {
+                }
+            }
+            releaseSpillFile(file)
+            throw error
+        }
+    }
+}
+
+private fun formatScriptSize(bytes: Long): String =
+    if (bytes >= 1024L * 1024L) {
+        "${bytes / (1024L * 1024L)} MiB"
+    } else {
+        "${bytes / 1024L} KiB"
+    }
 
 @OptIn(UnstableApi::class)
 private fun DataSpec.isWholeResourceFromStart(): Boolean =
@@ -259,3 +550,6 @@ private fun DataSpec.isWholeResourceFromStart(): Boolean =
 private const val SUBTITLE_LOAD_TAG = "SiloAssSidecar"
 private const val DEFAULT_SUBTITLE_READ_BUFFER_SIZE = 16 * 1024
 private const val ASS_SUBTITLE_READ_BUFFER_SIZE = 128 * 1024
+private const val SPILL_STREAM_BUFFER_BYTES = 64 * 1024
+private const val SPILL_TO_DISK_THRESHOLD_BYTES = 1024L * 1024L // 1 MiB
+private const val LOG_ASS_WIRE_THRESHOLD_BYTES = 4L * 1024L * 1024L // 4 MiB

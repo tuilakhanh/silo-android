@@ -21,9 +21,17 @@ public final class AssOverlayRenderConfigTest {
         assertEquals(64, midDevice4Gb.cacheSizeMb());
         assertEquals(AssOverlayRenderConfig.MAX_PIXELS_1080P, midDevice4Gb.maxRenderPixels());
 
+        AssOverlayRenderConfig highDevice8GbStandardHeap =
+                AssOverlayRenderConfig.forDevice(false, 8_000_000_000L, 256);
+        assertEquals(AssOverlayRenderConfig.Tier.HIGH, highDevice8GbStandardHeap.tier());
+        assertEquals(128, highDevice8GbStandardHeap.cacheSizeMb());
+        assertEquals(32 * 1024 * 1024, highDevice8GbStandardHeap.maxSingleFontBytes());
+        assertEquals(256L * 1024L * 1024L, highDevice8GbStandardHeap.maxInlineFontBytes());
+
         AssOverlayRenderConfig highDevice8Gb = AssOverlayRenderConfig.forDevice(false, 8_000_000_000L, 512);
         assertEquals(AssOverlayRenderConfig.Tier.HIGH, highDevice8Gb.tier());
         assertEquals(128, highDevice8Gb.cacheSizeMb());
+        assertEquals(64 * 1024 * 1024, highDevice8Gb.maxSingleFontBytes());
         assertEquals(AssOverlayRenderConfig.MAX_PIXELS_1080P, highDevice8Gb.maxRenderPixels());
 
         AssOverlayRenderConfig unknownDevice = AssOverlayRenderConfig.forDevice(false, 0L, 0);

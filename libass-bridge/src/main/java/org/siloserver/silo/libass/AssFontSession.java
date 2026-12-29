@@ -111,6 +111,12 @@ final class AssFontSession {
         }
     }
 
+    boolean isCurrentGeneration(long expectedGeneration) {
+        synchronized (lock) {
+            return !retired.get() && expectedGeneration == mediaGeneration;
+        }
+    }
+
     int maxSingleFontBytes() {
         return maxSingleFontBytes;
     }

@@ -2,6 +2,7 @@ package org.siloserver.silo.libass;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
@@ -390,15 +391,22 @@ final class AssInlineFontExtractor {
      */
     static final class StreamingExtractor {
         private static final int INITIAL_STRIPPED_CAP = 32 * 1024;
+        private static final int SINK_STAGE_CAP = 64 * 1024;
         private static final int INITIAL_LINE_CAP = 256;
+        private static final int MAX_RETAINED_LINE_CAP = 64 * 1024;
+        private static final int MAX_SINGLE_LINE_BYTES = 16 * 1024 * 1024;
         private static final int INITIAL_FONT_CAP = 64 * 1024;
+        private static final int LINEAR_FONT_GROWTH_THRESHOLD = 2 * 1024 * 1024;
+        private static final int LINEAR_FONT_GROWTH_STEP = 2 * 1024 * 1024;
 
         private final FontConsumer consumer;
         private final int maxSingleFontBytes;
         private final long maxStrippedScriptBytes;
+        private final OutputStream strippedSink;
 
-        private byte[] strippedBuf = new byte[INITIAL_STRIPPED_CAP];
+        private byte[] strippedBuf;
         private int strippedLen = 0;
+        private long strippedBytesWritten = 0L;
 
         private byte[] lineBuf = new byte[INITIAL_LINE_CAP];
         private int lineLen = 0;
@@ -415,6 +423,7 @@ final class AssInlineFontExtractor {
         private boolean currentFontOversized = false;
         private int decodedFontCount = 0;
         private int acceptedFontCount = 0;
+        private long decodedFontBytes = 0L;
         private boolean foundFontsSection = false;
 
         StreamingExtractor(
@@ -422,9 +431,20 @@ final class AssInlineFontExtractor {
                 int maxSingleFontBytes,
                 long maxStrippedScriptBytes
         ) {
+            this(consumer, maxSingleFontBytes, maxStrippedScriptBytes, null);
+        }
+
+        StreamingExtractor(
+                FontConsumer consumer,
+                int maxSingleFontBytes,
+                long maxStrippedScriptBytes,
+                OutputStream strippedSink
+        ) {
             this.consumer = consumer;
             this.maxSingleFontBytes = Math.max(0, maxSingleFontBytes);
             this.maxStrippedScriptBytes = Math.max(0L, maxStrippedScriptBytes);
+            this.strippedSink = strippedSink;
+            this.strippedBuf = new byte[strippedSink != null ? SINK_STAGE_CAP : INITIAL_STRIPPED_CAP];
         }
 
         void feed(byte[] chunk, int offset, int length) throws IOException {
@@ -435,12 +455,12 @@ final class AssInlineFontExtractor {
             if (pendingCr && pos < end) {
                 if (chunk[pos] == '\n') {
                     processLine(lineBuf, 0, lineLen, true, true);
-                    lineLen = 0;
+                    resetLineBuf();
                     pendingCr = false;
                     pos++;
                 } else {
                     processLine(lineBuf, 0, lineLen, true, false);
-                    lineLen = 0;
+                    resetLineBuf();
                     pendingCr = false;
                 }
             }
@@ -479,6 +499,23 @@ final class AssInlineFontExtractor {
         }
 
         byte[] finish() throws IOException {
+            finishInternal();
+            if (strippedSink != null) {
+                flushStrippedSink();
+                return new byte[0];
+            }
+            return Arrays.copyOf(strippedBuf, strippedLen);
+        }
+
+        long finishToSink() throws IOException {
+            finishInternal();
+            if (strippedSink != null) {
+                flushStrippedSink();
+            }
+            return strippedBytesWritten;
+        }
+
+        private void finishInternal() throws IOException {
             if (pendingCr) {
                 processLine(lineBuf, 0, lineLen, true, false);
                 lineLen = 0;
@@ -490,7 +527,15 @@ final class AssInlineFontExtractor {
             if (inFontsSection && currentFontName != null) {
                 flushFont();
             }
-            return Arrays.copyOf(strippedBuf, strippedLen);
+        }
+
+        private void flushStrippedSink() throws IOException {
+            if (strippedSink == null) return;
+            if (strippedLen > 0) {
+                strippedSink.write(strippedBuf, 0, strippedLen);
+                strippedLen = 0;
+            }
+            strippedSink.flush();
         }
 
         boolean foundFontsSection() {
@@ -503,6 +548,14 @@ final class AssInlineFontExtractor {
 
         int acceptedFontCount() {
             return acceptedFontCount;
+        }
+
+        long decodedFontBytes() {
+            return decodedFontBytes;
+        }
+
+        long strippedBytesWritten() {
+            return strippedBytesWritten;
         }
 
         private void dispatchLine(
@@ -518,19 +571,36 @@ final class AssInlineFontExtractor {
             } else {
                 appendToLineBuf(chunk, segStart, segLen);
                 processLine(lineBuf, 0, lineLen, hadCr, hadLf);
-                lineLen = 0;
+                resetLineBuf();
             }
         }
 
-        private void appendToLineBuf(byte[] src, int off, int len) {
+        private void appendToLineBuf(byte[] src, int off, int len) throws IOException {
             if (len <= 0) return;
-            int needed = lineLen + len;
+            long neededLong = (long) lineLen + len;
+            if (neededLong > MAX_SINGLE_LINE_BYTES) {
+                resetLineBuf();
+                throw new IOException(
+                        "ASS subtitle line exceeds " + MAX_SINGLE_LINE_BYTES + " byte limit"
+                );
+            }
+            int needed = (int) neededLong;
             if (needed > lineBuf.length) {
-                int newCap = Math.max(needed, lineBuf.length * 2);
-                lineBuf = Arrays.copyOf(lineBuf, newCap);
+                long grown = Math.min(
+                        (long) MAX_SINGLE_LINE_BYTES,
+                        Math.max((long) needed, (long) lineBuf.length * 2L)
+                );
+                lineBuf = Arrays.copyOf(lineBuf, (int) grown);
             }
             System.arraycopy(src, off, lineBuf, lineLen, len);
             lineLen = needed;
+        }
+
+        private void resetLineBuf() {
+            lineLen = 0;
+            if (lineBuf.length > MAX_RETAINED_LINE_CAP) {
+                lineBuf = new byte[INITIAL_LINE_CAP];
+            }
         }
 
         private void processLine(
@@ -617,12 +687,39 @@ final class AssInlineFontExtractor {
                 boolean hadLf
         ) throws IOException {
             int extra = (hadCr ? 1 : 0) + (hadLf ? 1 : 0);
-            long nextSize = (long) strippedLen + len + extra;
+            long lineBytes = (long) len + extra;
+            long nextSize = strippedBytesWritten + lineBytes;
             if (maxStrippedScriptBytes > 0L && nextSize > maxStrippedScriptBytes) {
                 throw new IOException(
                         "Stripped ASS subtitle script exceeds " + maxStrippedScriptBytes + " byte limit"
                 );
             }
+            if (strippedSink != null) {
+                if (strippedLen + lineBytes > strippedBuf.length) {
+                    if (strippedLen > 0) {
+                        strippedSink.write(strippedBuf, 0, strippedLen);
+                        strippedLen = 0;
+                    }
+                    if (lineBytes > strippedBuf.length) {
+                        if (len > 0) {
+                            strippedSink.write(buf, start, len);
+                        }
+                        if (hadCr) strippedBuf[strippedLen++] = '\r';
+                        if (hadLf) strippedBuf[strippedLen++] = '\n';
+                        strippedBytesWritten = nextSize;
+                        return;
+                    }
+                }
+                if (len > 0) {
+                    System.arraycopy(buf, start, strippedBuf, strippedLen, len);
+                    strippedLen += len;
+                }
+                if (hadCr) strippedBuf[strippedLen++] = '\r';
+                if (hadLf) strippedBuf[strippedLen++] = '\n';
+                strippedBytesWritten = nextSize;
+                return;
+            }
+
             int needed = (int) nextSize;
             if (needed > strippedBuf.length) {
                 long grown = Math.max((long) needed, (long) strippedBuf.length * 2L);
@@ -637,6 +734,7 @@ final class AssInlineFontExtractor {
             }
             if (hadCr) strippedBuf[strippedLen++] = '\r';
             if (hadLf) strippedBuf[strippedLen++] = '\n';
+            strippedBytesWritten = nextSize;
         }
 
         private void feedEncodedSlice(byte[] line, int start, int end) {
@@ -699,7 +797,12 @@ final class AssInlineFontExtractor {
 
         private void ensureDecodedCapacity(int needed) {
             if (needed <= decodedBuf.length) return;
-            long grown = Math.max((long) needed, (long) decodedBuf.length * 2L);
+            long grown;
+            if (decodedBuf.length < LINEAR_FONT_GROWTH_THRESHOLD) {
+                grown = Math.max((long) needed, (long) decodedBuf.length * 2L);
+            } else {
+                grown = Math.max((long) needed, (long) decodedBuf.length + LINEAR_FONT_GROWTH_STEP);
+            }
             grown = Math.min(grown, maxSingleFontBytes);
             decodedBuf = Arrays.copyOf(decodedBuf, (int) grown);
         }
@@ -737,12 +840,22 @@ final class AssInlineFontExtractor {
                 decodedBuf[decodedLen++] = (byte) (value >>> 16);
                 decodedBuf[decodedLen++] = (byte) (value >>> 8);
             }
-            byte[] decoded = Arrays.copyOf(decodedBuf, decodedLen);
-            resetFontAccumulators();
-            if (decoded.length == 0 || decoded.length > maxSingleFontBytes) {
+            if (decodedLen == 0 || decodedLen > maxSingleFontBytes) {
+                resetFontAccumulators();
                 return;
             }
+            byte[] decoded;
+            if (decodedLen == decodedBuf.length) {
+                decoded = decodedBuf;
+                decodedBuf = new byte[INITIAL_FONT_CAP];
+                decodedLen = 0;
+                carryCount = 0;
+            } else {
+                decoded = Arrays.copyOf(decodedBuf, decodedLen);
+                resetFontAccumulators();
+            }
             decodedFontCount++;
+            decodedFontBytes += decoded.length;
             if (consumer != null && consumer.accept(currentFontName, decoded)) {
                 acceptedFontCount++;
             }

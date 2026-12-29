@@ -35,6 +35,7 @@ import androidx.media3.extractor.text.SubtitleParser;
 import androidx.media3.ui.SubtitleView;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.List;
@@ -251,21 +252,104 @@ public final class LibassBridge {
                 && MimeTypes.VIDEO_MATROSKA.equals(format.containerMimeType);
     }
 
+    private static final androidx.media3.common.util.Consumer<CuesWithTiming> NOOP_CUES_CONSUMER =
+            cues -> {};
+
     /** Takes the fonts attached to one video; see {@link #fontReceiver}. */
     public interface FontReceiver {
         /** Returns false once the video is gone, when no more of its fonts are needed. */
         boolean addFont(String name, byte[] data);
     }
 
+    /** Summary produced after streaming an external ASS script through {@link InlineFontStreamStripper}. */
+    public static final class StripResult {
+        public final long strippedBytes;
+        public final int decodedFontCount;
+        public final long decodedFontBytes;
+        public final boolean foundFontsSection;
+
+        public StripResult(
+                long strippedBytes,
+                int decodedFontCount,
+                long decodedFontBytes,
+                boolean foundFontsSection
+        ) {
+            this.strippedBytes = strippedBytes;
+            this.decodedFontCount = decodedFontCount;
+            this.decodedFontBytes = decodedFontBytes;
+            this.foundFontsSection = foundFontsSection;
+        }
+    }
+
     /**
      * Streaming extractor that pulls inline {@code [Fonts]} out of a sidecar
-     * ASS byte stream as chunks arrive from the network, returning only the
-     * compact script text for replay caching and Media3 parsing.
+     * ASS byte stream as chunks arrive from the network, writing the stripped
+     * script either to an {@link OutputStream} (constant heap) or returning it
+     * as a {@code byte[]}.
      */
     public interface InlineFontStreamStripper {
         void feed(byte[] chunk, int offset, int length) throws IOException;
 
         byte[] finish() throws IOException;
+
+        StripResult finishToSink() throws IOException;
+    }
+
+    /**
+     * Line-aligned chunk consumer that streams stripped ASS/SSA script chunks
+     * directly into libass's native {@code ass_process_data} without buffering
+     * the whole script in Java heap.
+     */
+    public interface StreamingAssSink {
+        void feed(byte[] data, int offset, int length);
+
+        void finish();
+    }
+
+    /**
+     * Opens a streaming libass script sink for a sidecar ASS/SSA track, or
+     * returns {@code null} when native libass rendering is unavailable or
+     * currently retiring so callers fall back to Media3's stock extractor.
+     */
+    public StreamingAssSink openStreamingAssSink(Format format) {
+        ManagedHandler current = currentHandler();
+        if (!renderingSupported
+                || current == null
+                || current.isRetired()
+                || format == null
+                || !MimeTypes.TEXT_SSA.equals(format.sampleMimeType)
+                || isUnsupportedEmbeddedAss(format)) {
+            return null;
+        }
+        SubtitleParser parser;
+        try {
+            parser = current.assFactory.create(format);
+        } catch (IllegalStateException retiredRace) {
+            if (current.isRetired()) {
+                return null;
+            }
+            throw retiredRace;
+        }
+        return new StreamingAssSink() {
+            @Override
+            public void feed(byte[] data, int offset, int length) {
+                if (data == null || length <= 0 || current.isRetired()) return;
+                parser.parse(
+                        data,
+                        offset,
+                        length,
+                        SubtitleParser.OutputOptions.allCues(),
+                        NOOP_CUES_CONSUMER
+                );
+            }
+
+            @Override
+            public void finish() {
+                if (!current.isRetired()) {
+                    notifySidecarScriptLoaded();
+                }
+            }
+        };
     }
 
     /**
@@ -275,7 +359,7 @@ public final class LibassBridge {
      * buffering the full encoded file in JVM heap.
      */
     public InlineFontStreamStripper newInlineFontStripper(long maxStrippedScriptBytes) {
-        return newInlineFontStripper(maxStrippedScriptBytes, null);
+        return newInlineFontStripper(maxStrippedScriptBytes, null, null);
     }
 
     /**
@@ -286,6 +370,19 @@ public final class LibassBridge {
             long maxStrippedScriptBytes,
             FontReceiver cacheObserver
     ) {
+        return newInlineFontStripper(maxStrippedScriptBytes, null, cacheObserver);
+    }
+
+    /**
+     * Variant that streams stripped ASS lines directly into {@code strippedSink}
+     * (using a fixed 64 KiB staging buffer) so even 100+ MiB non-{@code [Fonts]}
+     * scripts never allocate large contiguous arrays on the ART heap.
+     */
+    public InlineFontStreamStripper newInlineFontStripper(
+            long maxStrippedScriptBytes,
+            OutputStream strippedSink,
+            FontReceiver cacheObserver
+    ) {
         ManagedHandler current = currentHandler();
         if (!renderingSupported || current == null || current.isRetired()) return null;
         AssFontSession session = current.fontSession;
@@ -294,13 +391,16 @@ public final class LibassBridge {
                 new AssInlineFontExtractor.StreamingExtractor(
                         (name, data) -> {
                             boolean accepted = session.addInlineFontIfCurrent(generation, name, data);
-                            if (cacheObserver != null) {
+                            if (cacheObserver != null
+                                    && accepted
+                                    && session.isCurrentGeneration(generation)) {
                                 cacheObserver.addFont(name, data);
                             }
                             return accepted;
                         },
                         session.maxSingleFontBytes(),
-                        maxStrippedScriptBytes
+                        maxStrippedScriptBytes,
+                        strippedSink
                 );
         return new InlineFontStreamStripper() {
             @Override
@@ -311,6 +411,17 @@ public final class LibassBridge {
             @Override
             public byte[] finish() throws IOException {
                 return extractor.finish();
+            }
+
+            @Override
+            public StripResult finishToSink() throws IOException {
+                long written = extractor.finishToSink();
+                return new StripResult(
+                        written,
+                        extractor.decodedFontCount(),
+                        extractor.decodedFontBytes(),
+                        extractor.foundFontsSection()
+                );
             }
         };
     }
