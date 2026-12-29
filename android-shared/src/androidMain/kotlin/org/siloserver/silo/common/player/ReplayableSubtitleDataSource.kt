@@ -38,42 +38,63 @@ import org.siloserver.silo.libass.LibassBridge
  * multi-megabyte contiguous arrays on the Java ART heap.
  *
  * A factory instance belongs to one subtitle child source, so its cache cannot
- * leak between tracks, sessions, or media mounts.
+ * leak between tracks, sessions, or media mounts. Calling [prepare] after
+ * [release] allocates a fresh cache generation so Media3 can safely re-prepare
+ * a previously released source.
  */
 @OptIn(UnstableApi::class)
 internal class ReplayableSubtitleDataSourceFactory(
     private val upstreamFactory: DataSource.Factory,
     private val maxBytes: Long = MAX_SUBTITLE_BYTES,
+    private val unstrippedFallbackMaxBytes: Long = MAX_SUBTITLE_BYTES,
     private val inlineFontStripperFactory: ((OutputStream, LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)? = null,
     private val diskCache: AssSidecarDiskCache? = null,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)? = null,
     private val stableCacheIdentity: String? = null,
     private val onLoadingChanged: ((Boolean) -> Unit)? = null,
 ) : DataSource.Factory {
-    private val cache = ReplayableSubtitleCache()
+    private val cacheLock = Any()
+    private var activeCache = ReplayableSubtitleCache()
 
-    override fun createDataSource(): DataSource = ReplayableSubtitleDataSource(
-        upstream = upstreamFactory.createDataSource(),
-        cache = cache,
-        maxBytes = maxBytes,
-        inlineFontStripperFactory = inlineFontStripperFactory,
-        diskCache = diskCache,
-        cachedFontReceiverFactory = cachedFontReceiverFactory,
-        stableCacheIdentity = stableCacheIdentity,
-        onLoadingChanged = onLoadingChanged,
-    )
+    override fun createDataSource(): DataSource {
+        val boundCache = synchronized(cacheLock) { activeCache }
+        return ReplayableSubtitleDataSource(
+            upstream = upstreamFactory.createDataSource(),
+            cache = boundCache,
+            maxBytes = maxBytes,
+            unstrippedFallbackMaxBytes = unstrippedFallbackMaxBytes,
+            inlineFontStripperFactory = inlineFontStripperFactory,
+            diskCache = diskCache,
+            cachedFontReceiverFactory = cachedFontReceiverFactory,
+            stableCacheIdentity = stableCacheIdentity,
+            onLoadingChanged = onLoadingChanged,
+        )
+    }
 
     /**
-     * Releases any cached spill file owned by this sidecar source once
-     * Media3 tears down the [androidx.media3.exoplayer.source.MediaSource].
+     * Re-arms the factory with a fresh replay-cache generation when Media3
+     * prepares (or re-prepares after [release]) the owning media source.
+     */
+    fun prepare() {
+        synchronized(cacheLock) {
+            if (activeCache.isReleased()) {
+                activeCache = ReplayableSubtitleCache()
+            }
+        }
+    }
+
+    /**
+     * Releases any cached spill file or disk-cache pin owned by the current
+     * generation once Media3 tears down the [androidx.media3.exoplayer.source.MediaSource].
      * Deletion is deferred while any active [DataSource] reader still holds
      * the file open and runs as soon as the last reader closes.
      */
     fun release() {
-        val removed = synchronized(cache) {
-            cache.released = true
-            val previous = cache.entry
-            cache.entry = null
+        val currentCache = synchronized(cacheLock) { activeCache }
+        val removed = synchronized(currentCache) {
+            currentCache.released = true
+            val previous = currentCache.entry
+            currentCache.entry = null
             previous
         }
         removed?.payload?.releaseOwnedResources()
@@ -142,7 +163,10 @@ private data class ReplayableSubtitleEntry(
 
 private class ReplayableSubtitleCache {
     var entry: ReplayableSubtitleEntry? = null
+    @Volatile
     var released: Boolean = false
+
+    fun isReleased(): Boolean = released
 }
 
 @OptIn(UnstableApi::class)
@@ -150,6 +174,7 @@ private class ReplayableSubtitleDataSource(
     private val upstream: DataSource,
     private val cache: ReplayableSubtitleCache,
     private val maxBytes: Long,
+    private val unstrippedFallbackMaxBytes: Long,
     private val inlineFontStripperFactory: ((OutputStream, LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)?,
     private val diskCache: AssSidecarDiskCache?,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)?,
@@ -169,12 +194,18 @@ private class ReplayableSubtitleDataSource(
     override fun open(dataSpec: DataSpec): Long {
         close()
 
-        val existing = synchronized(cache) { cache.entry }
-            ?.takeIf { it.requestedUri == dataSpec.uri }
+        if (cache.isReleased()) {
+            throw IOException("Subtitle data source factory was released")
+        }
+
+        val existing = synchronized(cache) {
+            if (cache.released) null else cache.entry
+        }?.takeIf { it.requestedUri == dataSpec.uri }
         if (existing != null) {
             try {
                 return openReplay(existing, dataSpec)
-            } catch (_: FileNotFoundException) {
+            } catch (missing: FileNotFoundException) {
+                if (cache.isReleased()) throw missing
                 // Disk cache file was purged between opens; drop stale entry and re-fetch.
                 synchronized(cache) {
                     if (cache.entry === existing) {
@@ -207,10 +238,14 @@ private class ReplayableSubtitleDataSource(
 
         var attempt = 0
         while (true) {
+            if (cache.isReleased()) {
+                throw IOException("Subtitle data source factory was released")
+            }
             val published = fetchAndPublish(dataSpec, fetchSpec)
             try {
                 return openReplay(published, dataSpec)
             } catch (missing: FileNotFoundException) {
+                if (cache.isReleased()) throw missing
                 // Disk cache entry was evicted concurrently between tryLoad/commit
                 // and RandomAccessFile open; drop it and re-fetch once.
                 synchronized(cache) {
@@ -228,15 +263,19 @@ private class ReplayableSubtitleDataSource(
         originalSpec: DataSpec,
         fetchSpec: DataSpec,
     ): ReplayableSubtitleEntry {
+        if (cache.isReleased()) {
+            throw IOException("Subtitle data source factory was released")
+        }
         val notifyLoading = onLoadingChanged != null && inlineFontStripperFactory != null
         if (notifyLoading) onLoadingChanged?.invoke(true)
+        var ownedPayload: ReplayPayload? = null
         try {
             val startNs = System.nanoTime()
             val declaredLength = upstream.open(fetchSpec)
             upstreamOpen = true
             val resolvedUri = upstream.uri ?: fetchSpec.uri
             val responseHeaders = upstream.responseHeaders
-            val payload = try {
+            try {
                 if (declaredLength >= 0L) {
                     checkedLimitedByteCount(
                         currentBytes = 0L,
@@ -245,7 +284,7 @@ private class ReplayableSubtitleDataSource(
                         limitName = "subtitle",
                     )
                 }
-                val cachedHit = if (diskCache != null && cachedFontReceiverFactory != null) {
+                val cacheResult = if (diskCache != null && cachedFontReceiverFactory != null) {
                     diskCache.tryLoad(
                         uri = resolvedUri,
                         responseHeaders = responseHeaders,
@@ -254,24 +293,35 @@ private class ReplayableSubtitleDataSource(
                         fontReceiver = cachedFontReceiverFactory.invoke(),
                     )
                 } else {
-                    null
+                    AssSidecarDiskCache.LoadResult.Miss
                 }
-                if (cachedHit != null) {
-                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                    Log.i(
-                        SUBTITLE_LOAD_TAG,
-                        "ASS disk cache HIT: skipped ${declaredLength / (1024 * 1024)} MiB body download, " +
-                            "loaded ${cachedHit.fontCount} fonts (${cachedHit.fontBytes / (1024 * 1024)} MiB) + " +
-                            "${formatScriptSize(cachedHit.scriptBytes)} script in ${elapsedMs}ms",
-                    )
-                    ReplayPayload.OnDisk(cachedHit.scriptFile, cachedHit.scriptBytes)
-                } else {
-                    loadFromUpstream(resolvedUri, responseHeaders, declaredLength, startNs)
+                ownedPayload = when (cacheResult) {
+                    is AssSidecarDiskCache.LoadResult.Hit -> {
+                        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                        Log.i(
+                            SUBTITLE_LOAD_TAG,
+                            "ASS disk cache HIT: skipped ${declaredLength / (1024 * 1024)} MiB body download, " +
+                                "loaded ${cacheResult.fontCount} fonts (${cacheResult.fontBytes / (1024 * 1024)} MiB) + " +
+                                "${formatScriptSize(cacheResult.scriptBytes)} script in ${elapsedMs}ms",
+                        )
+                        ReplayPayload.OnDisk(
+                            file = cacheResult.scriptFile,
+                            length = cacheResult.scriptBytes,
+                            onRelease = cacheResult.onReleaseReader,
+                        )
+                    }
+                    is AssSidecarDiskCache.LoadResult.Aborted -> {
+                        throw IOException("ASS sidecar load aborted due to media generation change")
+                    }
+                    is AssSidecarDiskCache.LoadResult.Miss -> {
+                        loadFromUpstream(resolvedUri, responseHeaders, declaredLength, startNs)
+                    }
                 }
             } finally {
-                upstream.close()
                 upstreamOpen = false
+                upstream.close()
             }
+            val payload = ownedPayload!!
             val entry = ReplayableSubtitleEntry(
                 requestedUri = originalSpec.uri,
                 resolvedUri = resolvedUri,
@@ -296,12 +346,17 @@ private class ReplayableSubtitleDataSource(
                     }
                 }
             }
+            // Ownership transferred to either `cache.entry` or `discardedPayload`.
+            ownedPayload = null
             discardedPayload?.releaseOwnedResources()
             if (sourceAlreadyReleased) {
                 entry.payload.releaseOwnedResources()
                 throw IOException("Subtitle data source factory was released during load")
             }
             return published
+        } catch (error: Throwable) {
+            ownedPayload?.releaseOwnedResources()
+            throw error
         } finally {
             if (notifyLoading) onLoadingChanged?.invoke(false)
         }
@@ -327,7 +382,11 @@ private class ReplayableSubtitleDataSource(
             is ReplayPayload.OnDisk -> {
                 val raf = replayDiskFile ?: return C.RESULT_END_OF_INPUT
                 val bytesRead = raf.read(buffer, offset, count)
-                if (bytesRead == -1) return C.RESULT_END_OF_INPUT
+                if (bytesRead == -1) {
+                    throw IOException(
+                        "Unexpected EOF reading cached subtitle at $replayPosition / $replayLimit bytes",
+                    )
+                }
                 replayPosition += bytesRead
                 bytesRead
             }
@@ -340,8 +399,10 @@ private class ReplayableSubtitleDataSource(
         replay?.responseHeaders ?: upstream.responseHeaders
 
     override fun close() {
-        if (upstreamOpen) upstream.close()
-        upstreamOpen = false
+        if (upstreamOpen) {
+            upstreamOpen = false
+            upstream.close()
+        }
         val raf = replayDiskFile
         replayDiskFile = null
         if (raf != null) {
@@ -424,16 +485,6 @@ private class ReplayableSubtitleDataSource(
         }
         var spillingSink: SpillingScriptOutputStream? = null
         var scriptOut: OutputStream? = null
-        val releaseSpill: (File) -> Unit = { file ->
-            if (diskCache != null) {
-                diskCache.releaseSpillFile(file)
-            } else {
-                try {
-                    file.delete()
-                } catch (_: Throwable) {
-                }
-            }
-        }
         return try {
             val observer = writer?.let { w ->
                 LibassBridge.FontReceiver { name, data ->
@@ -443,17 +494,32 @@ private class ReplayableSubtitleDataSource(
             scriptOut = if (writer != null) {
                 writer.openScriptOutputStream()
             } else {
-                newSpillingSink(releaseSpill).also { spillingSink = it }
+                newSpillingSink().also { spillingSink = it }
             }
 
             val stripper = inlineFontStripperFactory.invoke(scriptOut, observer)
-            if (stripper == null && writer != null) {
-                // Never stage or commit an unstripped ASS file (still containing [Fonts])
-                // into the persistent stripped-script disk cache.
-                closeQuietly(scriptOut)
-                writer.abort()
-                writer = null
-                scriptOut = newSpillingSink(releaseSpill).also { spillingSink = it }
+            val effectiveMaxBytes = if (stripper != null) {
+                maxBytes
+            } else {
+                minOf(maxBytes, unstrippedFallbackMaxBytes)
+            }
+            if (stripper == null) {
+                if (writer != null) {
+                    // Never stage or commit an unstripped ASS file (still containing [Fonts])
+                    // into the persistent stripped-script disk cache.
+                    closeQuietly(scriptOut)
+                    writer.abort()
+                    writer = null
+                    scriptOut = newSpillingSink().also { spillingSink = it }
+                }
+                if (declaredLength >= 0L) {
+                    checkedLimitedByteCount(
+                        currentBytes = 0L,
+                        additionalBytes = declaredLength,
+                        maxBytes = effectiveMaxBytes,
+                        limitName = "subtitle",
+                    )
+                }
             }
 
             val activeOut = scriptOut
@@ -466,7 +532,7 @@ private class ReplayableSubtitleDataSource(
                     totalWire = checkedLimitedByteCount(
                         currentBytes = totalWire,
                         additionalBytes = read.toLong(),
-                        maxBytes = maxBytes,
+                        maxBytes = effectiveMaxBytes,
                         limitName = "subtitle",
                     )
                     if (stripper != null) {
@@ -500,12 +566,16 @@ private class ReplayableSubtitleDataSource(
                 ) {
                     is AssSidecarDiskCache.CommitResult.CachedOnDisk -> {
                         cacheOutcome = "disk-cached"
-                        ReplayPayload.OnDisk(committed.file, committed.length)
+                        ReplayPayload.OnDisk(
+                            file = committed.file,
+                            length = committed.length,
+                            onRelease = committed.onReleaseReader,
+                        )
                     }
                     is AssSidecarDiskCache.CommitResult.TempOnDisk -> {
                         cacheOutcome = "disk-spill:cap_or_staging"
-                        ReplayPayload.OnDisk(committed.file, committed.length) {
-                            releaseSpill(committed.file)
+                        ReplayPayload.OnDisk(committed.reservation.file, committed.length) {
+                            committed.reservation.release()
                         }
                     }
                     is AssSidecarDiskCache.CommitResult.SmallInMemory -> {
@@ -548,13 +618,13 @@ private class ReplayableSubtitleDataSource(
         }
     }
 
-    private fun newSpillingSink(releaseSpill: (File) -> Unit): SpillingScriptOutputStream =
+    private fun newSpillingSink(): SpillingScriptOutputStream =
         SpillingScriptOutputStream(
             thresholdBytes = SPILL_TO_DISK_THRESHOLD_BYTES,
-            createSpillFile = {
-                diskCache?.createSpillFile() ?: File.createTempFile("silo-ass-spill-", ".ass")
+            createSpillReservation = { initialBytes ->
+                diskCache?.createSpillFile(initialReservedBytes = initialBytes)
+                    ?: FallbackTempSpillReservation(File.createTempFile("silo-ass-spill-", ".ass"))
             },
-            releaseSpillFile = releaseSpill,
         )
 
     private fun readPlainUpstreamBytes(): ByteArray {
@@ -586,18 +656,31 @@ private class ReplayableSubtitleDataSource(
     }
 }
 
+private class FallbackTempSpillReservation(
+    override val file: File,
+) : AssSidecarDiskCache.SpillReservation {
+    override fun reserveBytes(additionalBytes: Long) = Unit
+
+    override fun release() {
+        try {
+            file.delete()
+        } catch (_: Throwable) {
+        }
+    }
+}
+
 /**
  * Keeps small stripped ASS scripts in memory (`<= thresholdBytes`) to avoid
  * disk I/O for ordinary subtitles, and transparently spills to a temporary file
- * on disk the moment a large script crosses the threshold.
+ * on disk the moment a large script crosses the threshold while reserving bytes
+ * live against [AssSidecarDiskCache.SpillReservation].
  */
 private class SpillingScriptOutputStream(
     private val thresholdBytes: Long,
-    private val createSpillFile: () -> File,
-    private val releaseSpillFile: (File) -> Unit,
+    private val createSpillReservation: (Long) -> AssSidecarDiskCache.SpillReservation,
 ) : OutputStream() {
     private var memory: ByteArrayOutputStream? = ByteArrayOutputStream(32 * 1024)
-    private var spillFile: File? = null
+    private var spillReservation: AssSidecarDiskCache.SpillReservation? = null
     private var fileOut: OutputStream? = null
     private var totalWritten = 0L
 
@@ -635,10 +718,10 @@ private class SpillingScriptOutputStream(
     }
 
     fun toReplayPayload(): ReplayPayload {
-        val spilled = spillFile
-        if (spilled != null) {
-            return ReplayPayload.OnDisk(spilled, totalWritten) {
-                releaseSpillFile(spilled)
+        val reservation = spillReservation
+        if (reservation != null) {
+            return ReplayPayload.OnDisk(reservation.file, totalWritten) {
+                reservation.release()
             }
         }
         val bytes = memory?.toByteArray() ?: ByteArray(0)
@@ -652,23 +735,28 @@ private class SpillingScriptOutputStream(
         } catch (_: IOException) {
         }
         memory = null
-        spillFile?.let(releaseSpillFile)
-        spillFile = null
+        spillReservation?.release()
+        spillReservation = null
     }
 
     private fun ensureCapacity(additional: Int) {
-        if (fileOut != null) return
+        val existingReservation = spillReservation
+        if (existingReservation != null) {
+            existingReservation.reserveBytes(additional.toLong())
+            return
+        }
         if (totalWritten + additional <= thresholdBytes) return
-        val file = createSpillFile()
+        val initialBytes = totalWritten + additional.toLong()
+        val reservation = createSpillReservation(initialBytes)
         var out: OutputStream? = null
         try {
-            out = BufferedOutputStream(FileOutputStream(file), SPILL_STREAM_BUFFER_BYTES)
+            out = BufferedOutputStream(FileOutputStream(reservation.file), SPILL_STREAM_BUFFER_BYTES)
             val existing = memory
             if (existing != null && existing.size() > 0) {
                 existing.writeTo(out)
             }
             memory = null
-            spillFile = file
+            spillReservation = reservation
             fileOut = out
         } catch (error: Throwable) {
             if (out != null) {
@@ -677,7 +765,7 @@ private class SpillingScriptOutputStream(
                 } catch (_: IOException) {
                 }
             }
-            releaseSpillFile(file)
+            reservation.release()
             throw error
         }
     }

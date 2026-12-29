@@ -1260,6 +1260,7 @@ class SiloPlayerFactory(
                     .setCodecs(configuration.mimeType)
                     .build(),
                 onFreshLoad = retryPolicy::startFresh,
+                onSourcePrepared = { replayableFactory?.prepare() },
                 onSourceReleased = { replayableFactory?.release() },
             )
         }

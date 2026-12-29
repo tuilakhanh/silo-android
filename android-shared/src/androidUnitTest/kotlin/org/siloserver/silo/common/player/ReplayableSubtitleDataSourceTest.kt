@@ -213,18 +213,22 @@ class ReplayableSubtitleDataSourceTest {
 
             // Cache hit loads fonts and returns script file without reading into heap.
             val loadedFonts = mutableListOf<String>()
-            val hit = assertNotNull(
-                cache.tryLoad(uri, headers, 4096L) { name, _ ->
-                    loadedFonts += name
-                    true
-                },
-            )
+            val loadResult = cache.tryLoad(uri, headers, 4096L) { name, _ ->
+                loadedFonts += name
+                true
+            }
+            assertTrue(loadResult is AssSidecarDiskCache.LoadResult.Hit)
             assertEquals(listOf("TestFont.ttf"), loadedFonts)
-            assertEquals("[Events]\nDialogue: ok\n", hit.scriptFile.readText(Charsets.UTF_8))
+            assertEquals("[Events]\nDialogue: ok\n", loadResult.scriptFile.readText(Charsets.UTF_8))
+            loadResult.onReleaseReader()
+            result.onReleaseReader()
 
             // Past TTL -> expired and purged.
             nowMs += 20_000L
-            assertNull(cache.tryLoad(uri, headers, 4096L) { _, _ -> true })
+            assertEquals(
+                AssSidecarDiskCache.LoadResult.Miss,
+                cache.tryLoad(uri, headers, 4096L) { _, _ -> true },
+            )
 
             // Low free storage (< 512 MiB) and full storage (0 B) disable persistent caching cleanly.
             freeSpaceBytes = 200L * 1024L * 1024L
@@ -289,7 +293,11 @@ class ReplayableSubtitleDataSourceTest {
                 assertContentEquals(payload, readAll())
                 close()
             }
-            assertNull(cache.tryLoad(uri, headers, payload.size.toLong()) { _, _ -> true })
+            assertEquals(
+                AssSidecarDiskCache.LoadResult.Miss,
+                cache.tryLoad(uri, headers, payload.size.toLong()) { _, _ -> true },
+            )
+            factory.release()
         } finally {
             cacheRoot.deleteRecursively()
         }
@@ -312,6 +320,7 @@ class ReplayableSubtitleDataSourceTest {
             writer.onFontDecoded("FontB.ttf", byteArrayOf(4, 5, 6))
             val committed = writer.finish(9L, 4096L, 1024L)
             assertTrue(committed is AssSidecarDiskCache.CommitResult.CachedOnDisk)
+            committed.onReleaseReader()
 
             // Delete the second font file to simulate corruption.
             assertTrue(File(committed.file.parentFile, "font_1.bin").delete())
@@ -321,7 +330,7 @@ class ReplayableSubtitleDataSourceTest {
                 fedFonts += name
                 true
             }
-            assertNull(hit)
+            assertEquals(AssSidecarDiskCache.LoadResult.Miss, hit)
             assertTrue(fedFonts.isEmpty(), "Corrupt entry must not partially mutate fontReceiver")
         } finally {
             cacheRoot.deleteRecursively()
@@ -385,6 +394,8 @@ class ReplayableSubtitleDataSourceTest {
             }
             assertEquals(0L, upstream2.bytesRead, "Cache hit must skip reading upstream response body")
             assertEquals(listOf("Embedded.ttf"), replayedFonts)
+            factory1.release()
+            factory2.release()
 
             // Fallback URI key also strips Silo's signed `st=` token when stableIdentity is absent.
             val uriKeyA = AssSidecarDiskCache.cacheKey(
@@ -461,28 +472,33 @@ class ReplayableSubtitleDataSourceTest {
                 allFontsComplete = false,
             )
             assertTrue(incompleteCommit is AssSidecarDiskCache.CommitResult.SmallInMemory)
-            assertNull(cache.tryLoad(uri, headers, 4096L) { _, _ -> true })
+            assertEquals(
+                AssSidecarDiskCache.LoadResult.Miss,
+                cache.tryLoad(uri, headers, 4096L) { _, _ -> true },
+            )
 
-            // 3. Valid commit succeeds, then stale fontReceiver returning false aborts early.
+            // 3. Valid commit succeeds, then stale fontReceiver returning false returns Aborted early.
             val writer = assertNotNull(cache.beginWrite(uri, headers, 4096L))
             writer.openScriptOutputStream().use { it.write("[Events]\nDialogue: ok\n".encodeToByteArray()) }
             writer.onFontDecoded("Font0.ttf", byteArrayOf(1, 2, 3, 4))
             writer.onFontDecoded("Font1.ttf", byteArrayOf(5, 6, 7, 8))
             val committed = writer.finish(22L, 4096L, 1024L, allFontsComplete = true)
             assertTrue(committed is AssSidecarDiskCache.CommitResult.CachedOnDisk)
+            committed.onReleaseReader()
 
             var calls = 0
-            val abortedHit = cache.tryLoad(uri, headers, 4096L) { _, _ ->
+            val abortedResult = cache.tryLoad(uri, headers, 4096L) { _, _ ->
                 calls++
                 false
             }
-            assertNull(abortedHit)
+            assertEquals(AssSidecarDiskCache.LoadResult.Aborted, abortedResult)
             assertEquals(1, calls, "Must stop reading fonts as soon as fontReceiver returns false")
 
-            // 4. Truncated script file fails manifest v2 size verification and purges entry.
+            // 4. Truncated script file fails manifest v3 size verification and purges entry.
             committed.file.writeBytes("[Eve".encodeToByteArray())
             val fedOnTruncated = mutableListOf<String>()
-            assertNull(
+            assertEquals(
+                AssSidecarDiskCache.LoadResult.Miss,
                 cache.tryLoad(uri, headers, 4096L) { name, _ ->
                     fedOnTruncated += name
                     true
@@ -493,6 +509,245 @@ class ReplayableSubtitleDataSourceTest {
         } finally {
             cacheRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `factory prepare after release re-arms replay cache and retired generation fails before opening upstream`() {
+        val payload = "[Events]\nDialogue: ok\n".encodeToByteArray()
+        val upstream = RecordingDataSourceFactory(payload)
+        val factory = ReplayableSubtitleDataSourceFactory(upstream)
+        val uri = Uri.parse("https://example.test/subtitles/reprepare.ass")
+
+        factory.createDataSource().run {
+            assertEquals(payload.size.toLong(), open(DataSpec(uri)))
+            assertContentEquals(payload, readAll())
+            close()
+        }
+        assertEquals(1, upstream.openCount)
+
+        // Release tears down current generation; new opens on retired generation fail fast without HTTP.
+        factory.release()
+        val retiredReader = factory.createDataSource()
+        var threwOnRetired = false
+        try {
+            retiredReader.open(DataSpec(uri))
+        } catch (_: java.io.IOException) {
+            threwOnRetired = true
+        }
+        assertTrue(threwOnRetired)
+        assertEquals(1, upstream.openCount, "Retired generation must fail before opening upstream")
+
+        // Calling prepare() allocates a fresh active generation so Media3 re-prepare succeeds.
+        factory.prepare()
+        factory.createDataSource().run {
+            assertEquals(payload.size.toLong(), open(DataSpec(uri)))
+            assertContentEquals(payload, readAll())
+            close()
+        }
+        assertEquals(2, upstream.openCount)
+        factory.release()
+    }
+
+    @Test
+    fun `upstream close failure still releases newly created spill file without leaking`() {
+        val cacheRoot = Files.createTempDirectory("silo-ass-close-fail-test").toFile()
+        try {
+            val payload = ByteArray(1_500_000) { idx -> ('B'.code + (idx % 26)).toByte() }
+            val upstream = RecordingDataSourceFactory(
+                payload = payload,
+                headers = emptyMap(),
+                throwOnClose = true,
+            )
+            val diskCache = AssSidecarDiskCache(cacheRoot = cacheRoot)
+            val factory = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = upstream,
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
+                diskCache = diskCache,
+            )
+            val uri = Uri.parse("https://example.test/subtitles/close-fail.ass")
+            var threw = false
+            try {
+                factory.createDataSource().open(DataSpec(uri))
+            } catch (_: java.io.IOException) {
+                threw = true
+            }
+            assertTrue(threw)
+            assertEquals(0, diskCache.activeSpillCount(), "Spill file must be disposed when upstream.close() throws")
+            assertEquals(0L, diskCache.activeSpillReservedBytes())
+            assertEquals(0, File(cacheRoot, "tmp-spill").listFiles()?.size ?: 0)
+            factory.release()
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `live spill byte cap and free-space floor reject overflowing writes immediately`() {
+        val cacheRoot = Files.createTempDirectory("silo-ass-spill-cap-test").toFile()
+        try {
+            var freeSpaceBytes = 200L * 1024L * 1024L
+            val diskCache = AssSidecarDiskCache(
+                cacheRoot = cacheRoot,
+                maxTotalSpillBytes = 2L * 1024L * 1024L,
+                minSpillFreeStorageBytes = 64L * 1024L * 1024L,
+                usableSpaceProvider = { freeSpaceBytes },
+            )
+            val payload = ByteArray(2_500_000) { idx -> ('C'.code + (idx % 26)).toByte() }
+            val factory = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = RecordingDataSourceFactory(payload, headers = emptyMap()),
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
+                diskCache = diskCache,
+            )
+            var capRejected = false
+            try {
+                factory.createDataSource().open(DataSpec(Uri.parse("https://example.test/subtitles/overcap.ass")))
+            } catch (_: java.io.IOException) {
+                capRejected = true
+            }
+            assertTrue(capRejected, "Spill growth past maxTotalSpillBytes must fail live")
+            assertEquals(0, diskCache.activeSpillCount())
+            assertEquals(0L, diskCache.activeSpillReservedBytes())
+
+            // Emergency free-space floor also rejects spill when flash is nearly full.
+            freeSpaceBytes = 32L * 1024L * 1024L
+            val smallSpillPayload = ByteArray(1_200_000) { 'D'.code.toByte() }
+            val factoryLowDisk = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = RecordingDataSourceFactory(smallSpillPayload, headers = emptyMap()),
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
+                diskCache = diskCache,
+            )
+            var floorRejected = false
+            try {
+                factoryLowDisk.createDataSource().open(DataSpec(Uri.parse("https://example.test/subtitles/lowdisk.ass")))
+            } catch (_: java.io.IOException) {
+                floorRejected = true
+            }
+            assertTrue(floorRejected, "Spill below minSpillFreeStorageBytes must fail closed")
+            assertEquals(0, diskCache.activeSpillCount())
+            factory.release()
+            factoryLowDisk.release()
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `disk cache enforces font count, font name length, manifest footer, reader pinning, and abort without refetch`() {
+        val cacheRoot = Files.createTempDirectory("silo-ass-hardening-test").toFile()
+        try {
+            val cache = AssSidecarDiskCache(
+                cacheRoot = cacheRoot,
+                maxCacheBytes = 4096L,
+                minCacheableWireBytes = 1024L,
+                usableSpaceProvider = { 10L * 1024L * 1024L * 1024L },
+            )
+            val uri = Uri.parse("https://example.test/subtitles/hardened.ass")
+            val headers = mapOf("ETag" to listOf("\"h1\""))
+
+            // 1. Oversized font name aborts persistent cache commit.
+            val badNameWriter = assertNotNull(cache.beginWrite(uri, headers, 4096L))
+            badNameWriter.openScriptOutputStream().use { it.write("[Events]\n".encodeToByteArray()) }
+            val tooLongName = "a".repeat(AssSidecarDiskCache.MAX_CACHED_FONT_NAME_LENGTH + 1)
+            assertTrue(!badNameWriter.onFontDecoded(tooLongName, byteArrayOf(1, 2, 3)))
+            val badNameCommit = badNameWriter.finish(9L, 4096L, 1024L)
+            assertTrue(badNameCommit is AssSidecarDiskCache.CommitResult.SmallInMemory)
+
+            // 2. Exceeding MAX_CACHED_FONT_COUNT aborts persistent cache commit.
+            val manyFontsWriter = assertNotNull(cache.beginWrite(uri, headers, 4096L))
+            manyFontsWriter.openScriptOutputStream().use { it.write("[Events]\n".encodeToByteArray()) }
+            for (i in 0 until AssSidecarDiskCache.MAX_CACHED_FONT_COUNT) {
+                assertTrue(manyFontsWriter.onFontDecoded("f$i.ttf", byteArrayOf(1)))
+            }
+            assertTrue(!manyFontsWriter.onFontDecoded("overflow.ttf", byteArrayOf(1)))
+            val manyFontsCommit = manyFontsWriter.finish(9L, 4096L, 1024L)
+            assertTrue(manyFontsCommit is AssSidecarDiskCache.CommitResult.SmallInMemory)
+
+            // 3. Valid entry pinned by reader survives eviction, and stale receiver Aborted throws instead of refetching.
+            val writer = assertNotNull(cache.beginWrite(uri, headers, 4096L))
+            writer.openScriptOutputStream().use { it.write("[Events]\nDialogue: ok\n".encodeToByteArray()) }
+            assertTrue(writer.onFontDecoded("Valid.ttf", byteArrayOf(9, 8, 7, 6)))
+            val committed = writer.finish(22L, 4096L, 1024L) as AssSidecarDiskCache.CommitResult.CachedOnDisk
+            val entryDir = committed.file.parentFile!!
+
+            val hit = cache.tryLoad(uri, headers, 4096L) { _, _ -> true } as AssSidecarDiskCache.LoadResult.Hit
+            committed.onReleaseReader()
+            assertTrue(cache.pinnedEntryCount() >= 1)
+            assertTrue(entryDir.exists())
+            hit.onReleaseReader()
+            assertEquals(0, cache.pinnedEntryCount())
+
+            // Stale font receiver aborts without downloading upstream body.
+            val upstream = RecordingDataSourceFactory(ByteArray(4096) { 'Z'.code.toByte() }, headers = headers)
+            val factory = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = upstream,
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, _ -> passThroughStripper(sink) },
+                diskCache = cache,
+                cachedFontReceiverFactory = { LibassBridge.FontReceiver { _, _ -> false } },
+            )
+            var abortedThrew = false
+            try {
+                factory.createDataSource().open(DataSpec(uri))
+            } catch (_: java.io.IOException) {
+                abortedThrew = true
+            }
+            assertTrue(abortedThrew, "Stale generation abort must fail instead of falling through to upstream")
+            assertEquals(0L, upstream.bytesRead, "Aborted cache load must not download upstream body")
+            factory.release()
+
+            // 4. Truncated manifest (missing END footer) is rejected and purged.
+            val manifestFile = File(entryDir, "manifest.txt")
+            val truncatedLines = manifestFile.readLines(Charsets.UTF_8).dropLast(1)
+            manifestFile.writeText(truncatedLines.joinToString("\n") + "\n", Charsets.UTF_8)
+            assertEquals(
+                AssSidecarDiskCache.LoadResult.Miss,
+                cache.tryLoad(uri, headers, 4096L) { _, _ -> true },
+            )
+            assertTrue(!entryDir.exists(), "Truncated manifest entry should be purged")
+
+            // 5. Vary: * disables caching; semantic query params isolate even with stableIdentity.
+            assertNull(AssSidecarDiskCache.cacheKey(uri, headers + ("Vary" to listOf("*")), 4096L))
+            val keyV1 = AssSidecarDiskCache.cacheKey(
+                Uri.parse("https://silo.local/sub.ass?variant=signs&st=tok1"),
+                headers,
+                4096L,
+                stableIdentity = "https://silo.local|track:1",
+            )
+            val keyV2 = AssSidecarDiskCache.cacheKey(
+                Uri.parse("https://silo.local/sub.ass?variant=full&st=tok2"),
+                headers,
+                4096L,
+                stableIdentity = "https://silo.local|track:1",
+            )
+            assertNotNull(keyV1)
+            assertNotNull(keyV2)
+            assertTrue(keyV1 != keyV2, "Semantic query params must differentiate keys even with stableIdentity")
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `null stripper fallback enforces conservative unstrippedFallbackMaxBytes cap`() {
+        val payload = ByteArray(2048) { 'U'.code.toByte() }
+        val upstream = RecordingDataSourceFactory(payload, headers = emptyMap())
+        val factory = ReplayableSubtitleDataSourceFactory(
+            upstreamFactory = upstream,
+            maxBytes = 512L * 1024L * 1024L,
+            unstrippedFallbackMaxBytes = 1024L,
+            inlineFontStripperFactory = { _, _ -> null },
+        )
+        var rejected = false
+        try {
+            factory.createDataSource().open(DataSpec(Uri.parse("https://example.test/subtitles/huge-unstripped.ass")))
+        } catch (_: java.io.IOException) {
+            rejected = true
+        }
+        assertTrue(rejected, "Unstripped fallback must enforce unstrippedFallbackMaxBytes instead of 512 MiB")
+        factory.release()
     }
 
     private fun passThroughStripper(
@@ -530,6 +785,7 @@ class ReplayableSubtitleDataSourceTest {
 private class RecordingDataSourceFactory(
     val payload: ByteArray,
     val headers: Map<String, List<String>> = mapOf("ETag" to listOf("\"subtitle\"")),
+    val throwOnClose: Boolean = false,
 ) : DataSource.Factory {
     var openCount = 0
     var bytesRead = 0L
@@ -568,6 +824,9 @@ private class RecordingDataSourceFactory(
 
         override fun close() {
             uri = null
+            if (throwOnClose) {
+                throw java.io.IOException("Simulated upstream close failure")
+            }
         }
     }
 }
