@@ -87,6 +87,13 @@ public final class LibassBridge {
      * fails fatally, seamlessly resuming the legacy {@link AssSubtitleView} path.
      */
     private volatile boolean frameSyncedOverlayEnabled;
+    /**
+     * True while the initialized ExoPlayer is outputting through a tunneled
+     * video pipeline, where Media3 does not deliver
+     * {@code VideoFrameMetadataListener} callbacks and {@link SiloLibassRenderer}
+     * must drive the overlay clock instead.
+     */
+    private volatile boolean tunnelingActive;
     private volatile LongSupplier subtitleOffsetSupplier = () -> 0L;
     private WeakReference<SubtitleView> hostRef = new WeakReference<>(null);
     private WeakReference<AssSubtitleView> legacyOverlayRef = new WeakReference<>(null);
@@ -166,7 +173,10 @@ public final class LibassBridge {
         if (!isRenderingSelectedTrack()) {
             return "Media3Text";
         }
-        return frameSyncedOverlayEnabled ? "libass (frame-synced)" : "libass (legacy)";
+        if (!frameSyncedOverlayEnabled) {
+            return "libass (legacy)";
+        }
+        return tunnelingActive ? "libass (tunneled-clock)" : "libass (frame-synced)";
     }
 
     /**
@@ -484,6 +494,7 @@ public final class LibassBridge {
         activeMediaLifecycleListener = null;
         activeAssListener = null;
         selectedAssFormat = null;
+        tunnelingActive = false;
         retireOverlay();
         notifySubtitleRendererChanged();
     }
@@ -634,7 +645,14 @@ public final class LibassBridge {
                 result[base.length] = new SiloLibassRenderer(
                         handlerSlot.acquireForRenderer(),
                         safeOffset,
-                        () -> frameSyncedOverlayEnabled
+                        () -> frameSyncedOverlayEnabled,
+                        () -> tunnelingActive,
+                        mediaPositionUs -> {
+                            FrameSyncedAssOverlayView overlay = frameOverlayRef.get();
+                            if (overlay != null) {
+                                overlay.onTunneledClockTick(mediaPositionUs);
+                            }
+                        }
                 );
                 return result;
             }
@@ -667,6 +685,7 @@ public final class LibassBridge {
         }
         ManagedHandler current = handlerSlot.adoptForPlayer();
         initializedPlayer = player;
+        tunnelingActive = player.isTunnelingEnabled();
         // Registered before AssHandler.init(player) so onPlaylistReplaced
         // observes hasTracks()/getRender() before AssHandler clears them and
         // clears native fonts only when libass was actually initialized.
@@ -677,6 +696,7 @@ public final class LibassBridge {
                         || reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                     current.fontSession.onPlaylistReplaced();
                 }
+                tunnelingActive = player.isTunnelingEnabled();
                 selectedAssFormat = null;
                 syncFrameOverlayTrackActive();
                 notifySubtitleRendererChanged();
@@ -684,6 +704,7 @@ public final class LibassBridge {
 
             @Override
             public void onTracksChanged(Tracks tracks) {
+                tunnelingActive = player.isTunnelingEnabled();
                 Format selected = findSelectedAssFormat(tracks);
                 // AssHandler ignores a newly selected track until its script
                 // has loaded and keeps drawing the previous one, for as long as
@@ -697,6 +718,17 @@ public final class LibassBridge {
                 selectedAssFormat = selected;
                 syncFrameOverlayTrackActive();
                 notifySubtitleRendererChanged();
+            }
+
+            @Override
+            public void onPlaybackParametersChanged(
+                    androidx.media3.common.PlaybackParameters playbackParameters
+            ) {
+                boolean nowTunneled = player.isTunnelingEnabled();
+                if (nowTunneled != tunnelingActive) {
+                    tunnelingActive = nowTunneled;
+                    notifySubtitleRendererChanged();
+                }
             }
         };
         activeMediaLifecycleListener = lifecycleListener;
@@ -1434,15 +1466,21 @@ public final class LibassBridge {
         private final ManagedHandler managed;
         private final LongSupplier subtitleOffsetUs;
         private final java.util.function.BooleanSupplier suppressedByFrameOverlay;
+        private final java.util.function.BooleanSupplier tunnelingActive;
+        private final java.util.function.LongConsumer tunneledClockSink;
 
         private SiloLibassRenderer(
                 ManagedHandler managed,
                 LongSupplier subtitleOffsetUs,
-                java.util.function.BooleanSupplier suppressedByFrameOverlay
+                java.util.function.BooleanSupplier suppressedByFrameOverlay,
+                java.util.function.BooleanSupplier tunnelingActive,
+                java.util.function.LongConsumer tunneledClockSink
         ) {
             this.managed = managed;
             this.subtitleOffsetUs = subtitleOffsetUs;
             this.suppressedByFrameOverlay = suppressedByFrameOverlay;
+            this.tunnelingActive = tunnelingActive;
+            this.tunneledClockSink = tunneledClockSink;
         }
 
         @Override
@@ -1453,7 +1491,12 @@ public final class LibassBridge {
         @Override
         public void render(long positionUs, long elapsedRealtimeUs) {
             if (managed == null || managed.isRetired()) return;
-            if (suppressedByFrameOverlay.getAsBoolean()) return;
+            if (suppressedByFrameOverlay.getAsBoolean()) {
+                if (tunnelingActive.getAsBoolean()) {
+                    tunneledClockSink.accept(positionUs - MEDIA3_RENDERER_POSITION_OFFSET_US);
+                }
+                return;
+            }
             // Positive Silo offset means "show later", so render libass at an
             // earlier media time. Ordinary Media3 cues receive the same offset
             // by shifting their start timestamps in OffsetSubtitleParserFactory.

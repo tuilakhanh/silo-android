@@ -36,6 +36,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private static final long TEARDOWN_TIMEOUT_MS = 500L;
     private static final long BUFFERED_POSITION_POLL_MS = 250L;
     private static final long PIP_FRAME_THROTTLE_NS = 100_000_000L; // ~10fps in small PiP window
+    private static final long TUNNELED_CLOCK_MIN_INTERVAL_NS = 16_000_000L; // ~60Hz max in tunneled mode
     private static final long STREAM_CLOCK_OFFSET_THRESHOLD_US = 50_000L;
 
     private final AssHandler assHandler;
@@ -61,6 +62,8 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private boolean detached = false;
     private boolean pollingBufferedPosition = false;
     private volatile long lastPipDispatchNs = 0L;
+    private volatile long lastTunneledDispatchNs = 0L;
+    private volatile long lastTunneledClockMs = Long.MIN_VALUE;
     private volatile boolean seekPendingFrame = false;
     private final AtomicBoolean scriptLoadedPending = new AtomicBoolean(false);
     private final Runnable scriptLoadedRunnable = () -> {
@@ -109,6 +112,39 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
             }
         }
     };
+
+    /**
+     * Clock-driven fallback tick invoked by {@code SiloLibassRenderer} when
+     * Android TV tunneled playback is active (Media3 does not invoke
+     * {@link VideoFrameMetadataListener} for tunneled output surfaces).
+     */
+    void onTunneledClockTick(long mediaPositionUs) {
+        if (mediaPositionUs < 0L) {
+            return;
+        }
+        lastVideoPtsUs.set(mediaPositionUs);
+        seekPendingFrame = false;
+        if (!assTrackActive.get() || overlayHidden) {
+            return;
+        }
+        long nowNs = System.nanoTime();
+        long minIntervalNs = reducedPowerMode.get()
+                ? PIP_FRAME_THROTTLE_NS
+                : TUNNELED_CLOCK_MIN_INTERVAL_NS;
+        long mediaMs = mediaPositionUs / 1000L;
+        if (mediaMs == lastTunneledClockMs && nowNs - lastTunneledDispatchNs < 250_000_000L) {
+            return;
+        }
+        if (nowNs - lastTunneledDispatchNs < minIntervalNs) {
+            return;
+        }
+        lastTunneledClockMs = mediaMs;
+        lastTunneledDispatchNs = nowNs;
+        AssGlDisplayThread thread = displayThread;
+        if (thread != null) {
+            thread.requestFrame(mediaPositionUs, C.TIME_UNSET, false);
+        }
+    }
 
     private final Player.Listener playerStateListener = new Player.Listener() {
         @Override
@@ -458,6 +494,8 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     }
 
     private void invalidateAndRedrawCurrentPosition() {
+        lastTunneledClockMs = Long.MIN_VALUE;
+        lastTunneledDispatchNs = 0L;
         AssGlDisplayThread thread = displayThread;
         if (thread != null) {
             thread.invalidateContent();
