@@ -423,12 +423,73 @@ class ReplayableSubtitleDataSourceTest {
         assertEquals(
             mapOf(
                 "https://Silo.Local:8443/app/api/v2/stream/sess-1/subtitles/0.ass?st=tok" to
-                    "https://silo.local:8443|file:7897:subtitle:0",
+                    "https://silo.local:8443/app|file:7897:subtitle:0",
                 "https://Silo.Local:8443/app/api/v2/stream/sess-1/subtitles/1.ass" to
-                    "https://silo.local:8443|download:42",
+                    "https://silo.local:8443/app|download:42",
             ),
             identities,
         )
+    }
+
+    @Test
+    fun `disk cache rejects truncated files, incomplete font captures, no-store, and stale receivers`() {
+        val cacheRoot = Files.createTempDirectory("silo-ass-integrity-test").toFile()
+        try {
+            val cache = AssSidecarDiskCache(
+                cacheRoot = cacheRoot,
+                minCacheableWireBytes = 1024L,
+                usableSpaceProvider = { 10L * 1024L * 1024L * 1024L },
+            )
+            val uri = Uri.parse("https://example.test/subtitles/integrity.ass")
+            val headers = mapOf("ETag" to listOf("\"int-v1\""))
+
+            // 1. Cache-Control: no-store disables caching.
+            val noStoreHeaders = headers + ("Cache-Control" to listOf("private, no-store"))
+            assertNull(AssSidecarDiskCache.cacheKey(uri, noStoreHeaders, 4096L))
+
+            // 2. Incomplete font capture never persists into disk cache.
+            val incompleteWriter = assertNotNull(cache.beginWrite(uri, headers, 4096L))
+            incompleteWriter.openScriptOutputStream().use { it.write("[Events]\n".encodeToByteArray()) }
+            incompleteWriter.onFontDecoded("OnlyFont.ttf", byteArrayOf(1, 2, 3))
+            val incompleteCommit = incompleteWriter.finish(
+                strippedScriptBytes = 9L,
+                totalWireBytes = 4096L,
+                smallInMemoryMaxBytes = 1024L,
+                allFontsComplete = false,
+            )
+            assertTrue(incompleteCommit is AssSidecarDiskCache.CommitResult.SmallInMemory)
+            assertNull(cache.tryLoad(uri, headers, 4096L) { _, _ -> true })
+
+            // 3. Valid commit succeeds, then stale fontReceiver returning false aborts early.
+            val writer = assertNotNull(cache.beginWrite(uri, headers, 4096L))
+            writer.openScriptOutputStream().use { it.write("[Events]\nDialogue: ok\n".encodeToByteArray()) }
+            writer.onFontDecoded("Font0.ttf", byteArrayOf(1, 2, 3, 4))
+            writer.onFontDecoded("Font1.ttf", byteArrayOf(5, 6, 7, 8))
+            val committed = writer.finish(22L, 4096L, 1024L, allFontsComplete = true)
+            assertTrue(committed is AssSidecarDiskCache.CommitResult.CachedOnDisk)
+
+            var calls = 0
+            val abortedHit = cache.tryLoad(uri, headers, 4096L) { _, _ ->
+                calls++
+                false
+            }
+            assertNull(abortedHit)
+            assertEquals(1, calls, "Must stop reading fonts as soon as fontReceiver returns false")
+
+            // 4. Truncated script file fails manifest v2 size verification and purges entry.
+            committed.file.writeBytes("[Eve".encodeToByteArray())
+            val fedOnTruncated = mutableListOf<String>()
+            assertNull(
+                cache.tryLoad(uri, headers, 4096L) { name, _ ->
+                    fedOnTruncated += name
+                    true
+                },
+            )
+            assertTrue(fedOnTruncated.isEmpty())
+            assertTrue(!committed.file.exists(), "Truncated cache entry should be purged")
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
     }
 
     private fun passThroughStripper(

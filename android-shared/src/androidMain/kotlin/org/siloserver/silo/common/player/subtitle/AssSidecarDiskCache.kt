@@ -55,11 +55,12 @@ internal class AssSidecarDiskCache(
 
     interface Writer {
         fun openScriptOutputStream(): OutputStream
-        fun onFontDecoded(name: String, data: ByteArray)
+        fun onFontDecoded(name: String, data: ByteArray): Boolean
         fun finish(
             strippedScriptBytes: Long,
             totalWireBytes: Long,
             smallInMemoryMaxBytes: Long,
+            allFontsComplete: Boolean = true,
         ): CommitResult
         fun abort()
     }
@@ -93,13 +94,13 @@ internal class AssSidecarDiskCache(
         val manifest = File(entryDir, MANIFEST_FILE)
         val scriptFile = File(entryDir, SCRIPT_FILE)
 
-        val validated: Pair<List<Pair<File, String>>, Long>?
-        val observedMtime: Long
+        val validated: Pair<List<Triple<File, Long, String>>, Long>?
+        val updatedMtime: Long
         synchronized(CACHE_LOCK) {
             if (!manifest.isFile || !scriptFile.isFile) return null
-            observedMtime = entryDir.lastModified()
+            val existingMtime = entryDir.lastModified()
             val now = clockMs()
-            if (maxEntryAgeMs > 0L && now - observedMtime > maxEntryAgeMs) {
+            if (maxEntryAgeMs > 0L && now - existingMtime > maxEntryAgeMs) {
                 deleteRecursivelyQuietly(entryDir)
                 return null
             }
@@ -110,39 +111,66 @@ internal class AssSidecarDiskCache(
                 deleteRecursivelyQuietly(entryDir)
                 return null
             }
-            if (lines.isEmpty() || lines[0] != MANIFEST_VERSION) {
+            if (lines.size < 2 || lines[0] != MANIFEST_VERSION) {
                 deleteRecursivelyQuietly(entryDir)
                 return null
             }
-            val fontEntries = ArrayList<Pair<File, String>>(lines.size - 1)
-            for (i in 1 until lines.size) {
+            val scriptParts = lines[1].split('\t')
+            val expectedScriptBytes = if (scriptParts.size == 2 && scriptParts[0] == SCRIPT_MANIFEST_KEY) {
+                scriptParts[1].toLongOrNull()
+            } else {
+                null
+            }
+            if (expectedScriptBytes == null || expectedScriptBytes < 0L || scriptFile.length() != expectedScriptBytes) {
+                deleteRecursivelyQuietly(entryDir)
+                return null
+            }
+            val fontEntries = ArrayList<Triple<File, Long, String>>(lines.size - 2)
+            for (i in 2 until lines.size) {
                 val line = lines[i]
-                val tab = line.indexOf('\t')
-                if (tab <= 0 || tab + 1 >= line.length) continue
-                val fileName = line.substring(0, tab)
-                val fontName = line.substring(tab + 1)
-                val fontFile = File(entryDir, fileName)
-                if (!fontFile.isFile) {
+                if (line.isEmpty()) continue
+                val firstTab = line.indexOf('\t')
+                val secondTab = if (firstTab > 0) line.indexOf('\t', firstTab + 1) else -1
+                if (firstTab <= 0 || secondTab <= firstTab + 1 || secondTab + 1 >= line.length) {
                     deleteRecursivelyQuietly(entryDir)
                     return null
                 }
-                fontEntries.add(fontFile to fontName)
+                val fileName = line.substring(0, firstTab)
+                val expectedFontBytes = line.substring(firstTab + 1, secondTab).toLongOrNull()
+                val fontName = line.substring(secondTab + 1)
+                val fontFile = File(entryDir, fileName)
+                if (expectedFontBytes == null || expectedFontBytes <= 0L ||
+                    !fontFile.isFile || fontFile.length() != expectedFontBytes
+                ) {
+                    deleteRecursivelyQuietly(entryDir)
+                    return null
+                }
+                fontEntries.add(Triple(fontFile, expectedFontBytes, fontName))
             }
             entryDir.setLastModified(now)
-            validated = fontEntries to scriptFile.length()
+            updatedMtime = entryDir.lastModified()
+            validated = fontEntries to expectedScriptBytes
         }
 
         val (fontEntries, scriptLength) = validated ?: return null
         return try {
             var fontCount = 0
             var fontBytes = 0L
-            for ((fontFile, fontName) in fontEntries) {
+            for ((fontFile, expectedFontBytes, fontName) in fontEntries) {
                 val bytes = fontFile.readBytes()
-                fontReceiver.addFont(fontName, bytes)
+                if (bytes.size.toLong() != expectedFontBytes) {
+                    throw IOException("Cached ASS font size mismatch for $fontName")
+                }
+                if (!fontReceiver.addFont(fontName, bytes)) {
+                    // Caller media generation moved on; stop reading fonts immediately.
+                    return null
+                }
                 fontCount++
                 fontBytes += bytes.size.toLong()
             }
-            if (!scriptFile.isFile) return null
+            if (!scriptFile.isFile || scriptFile.length() != scriptLength) {
+                throw IOException("Cached ASS script size mismatch for $key")
+            }
             Hit(
                 scriptFile = scriptFile,
                 scriptBytes = scriptLength,
@@ -153,7 +181,7 @@ internal class AssSidecarDiskCache(
             Log.w(TAG, "Failed reading cached ASS sidecar $key", error)
             synchronized(CACHE_LOCK) {
                 // Only purge if another writer has not already replaced this directory.
-                if (entryDir.isDirectory && entryDir.lastModified() == observedMtime) {
+                if (entryDir.isDirectory && entryDir.lastModified() == updatedMtime) {
                     deleteRecursivelyQuietly(entryDir)
                 }
             }
@@ -186,37 +214,66 @@ internal class AssSidecarDiskCache(
             private val manifestEntries = mutableListOf<String>()
             private val stagedFontFiles = mutableListOf<File>()
             private var stagedFontBytes = 0L
+            private var stagedScriptBytes = 0L
             private var scriptStream: OutputStream? = null
             private var failed = false
 
             override fun openScriptOutputStream(): OutputStream {
-                val out = BufferedOutputStream(FileOutputStream(stagedScriptFile), SCRIPT_STREAM_BUFFER_BYTES)
-                scriptStream = out
-                return out
+                val buffered = BufferedOutputStream(FileOutputStream(stagedScriptFile), SCRIPT_STREAM_BUFFER_BYTES)
+                val tracked = object : OutputStream() {
+                    override fun write(b: Int) {
+                        buffered.write(b)
+                        onScriptBytesStaged(1L)
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        buffered.write(b, off, len)
+                        if (len > 0) onScriptBytesStaged(len.toLong())
+                    }
+
+                    override fun flush() = buffered.flush()
+
+                    override fun close() = buffered.close()
+                }
+                scriptStream = tracked
+                return tracked
             }
 
-            override fun onFontDecoded(name: String, data: ByteArray) {
-                if (failed) return
-                // Bound staged font bytes live against the pre-staging cap so an
-                // oversized ASS never fills low-storage flash before finish().
-                if (stagedFontBytes + data.size.toLong() > initialCap) {
+            private fun onScriptBytesStaged(added: Long) {
+                stagedScriptBytes += added
+                if (!failed && stagedFontBytes + stagedScriptBytes > initialCap) {
+                    // Entry will not fit the persistent cache cap; drop staged font
+                    // files immediately to avoid holding extra flash space while
+                    // the stripped script finishes spilling for this playback.
                     failed = true
                     deleteStagedFontsQuietly()
-                    return
+                }
+            }
+
+            override fun onFontDecoded(name: String, data: ByteArray): Boolean {
+                if (failed) return false
+                // Bound staged font + script bytes live against the pre-staging cap so an
+                // oversized ASS never fills low-storage flash before finish().
+                if (stagedFontBytes + stagedScriptBytes + data.size.toLong() > initialCap) {
+                    failed = true
+                    deleteStagedFontsQuietly()
+                    return false
                 }
                 val index = manifestEntries.size
                 val fileName = "font_$index.bin"
                 val fontFile = File(stagingDir, fileName)
-                try {
+                return try {
                     fontFile.writeBytes(data)
                     val safeName = name.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
-                    manifestEntries.add("$fileName\t$safeName")
+                    manifestEntries.add("$fileName\t${data.size}\t$safeName")
                     stagedFontFiles.add(fontFile)
                     stagedFontBytes += data.size.toLong()
+                    true
                 } catch (error: IOException) {
                     failed = true
                     deleteStagedFontsQuietly()
                     Log.w(TAG, "Failed staging ASS font $name", error)
+                    false
                 }
             }
 
@@ -224,17 +281,22 @@ internal class AssSidecarDiskCache(
                 strippedScriptBytes: Long,
                 totalWireBytes: Long,
                 smallInMemoryMaxBytes: Long,
+                allFontsComplete: Boolean,
             ): CommitResult {
                 closeScriptStream()
                 val totalEntryBytes = stagedFontBytes + strippedScriptBytes
                 val shouldPersist = !failed &&
+                    allFontsComplete &&
                     totalWireBytes >= minCacheableWireBytes &&
                     (manifestEntries.isNotEmpty() || strippedScriptBytes >= minCacheableWireBytes) &&
-                    totalEntryBytes <= initialCap
+                    totalEntryBytes <= initialCap &&
+                    stagedScriptFile.isFile &&
+                    stagedScriptFile.length() == strippedScriptBytes
                 if (shouldPersist) {
                     try {
                         val manifestText = buildString {
                             append(MANIFEST_VERSION).append('\n')
+                            append(SCRIPT_MANIFEST_KEY).append('\t').append(strippedScriptBytes).append('\n')
                             for (entry in manifestEntries) {
                                 append(entry).append('\n')
                             }
@@ -482,8 +544,9 @@ internal class AssSidecarDiskCache(
         private const val TAG = "SiloAssSidecar"
         private const val MANIFEST_FILE = "manifest.txt"
         private const val SCRIPT_FILE = "script.ass"
+        private const val SCRIPT_MANIFEST_KEY = "script"
         private const val SPILL_DIR_NAME = "tmp-spill"
-        private const val MANIFEST_VERSION = "v1"
+        private const val MANIFEST_VERSION = "v2"
         private const val SCRIPT_STREAM_BUFFER_BYTES = 64 * 1024
         private const val USABLE_SPACE_FRACTION_DIVISOR = 10L // At most 10% of free storage
         private const val ORPHAN_TMP_AGE_MS = 10L * 60L * 1000L // 10 minutes
@@ -521,6 +584,9 @@ internal class AssSidecarDiskCache(
             declaredLength: Long,
             stableIdentity: String? = null,
         ): String? {
+            if (hasNoStoreCacheControl(responseHeaders)) {
+                return null
+            }
             val etag = firstHeaderIgnoreCase(responseHeaders, "ETag")?.trim().orEmpty()
             val lastModified = firstHeaderIgnoreCase(responseHeaders, "Last-Modified")?.trim().orEmpty()
             if (etag.isEmpty() && lastModified.isEmpty()) {
@@ -536,6 +602,21 @@ internal class AssSidecarDiskCache(
             }
         }
 
+        private fun hasNoStoreCacheControl(headers: Map<String, List<String>>): Boolean {
+            for ((key, values) in headers) {
+                if (!key.equals("Cache-Control", ignoreCase = true)) continue
+                for (value in values) {
+                    val directives = value.split(',')
+                    for (directive in directives) {
+                        if (directive.trim().equals("no-store", ignoreCase = true)) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
         private fun normalizedUriIdentity(uri: Uri): String {
             val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
             val authority = uri.authority?.lowercase(Locale.US).orEmpty()
@@ -544,7 +625,10 @@ internal class AssSidecarDiskCache(
                 uri.queryParameterNames
                     .filter { it.lowercase(Locale.US) !in VOLATILE_QUERY_PARAMS }
                     .sorted()
-                    .flatMap { name -> uri.getQueryParameters(name).map { value -> "$name=$value" } }
+                    .flatMap { name ->
+                        uri.getQueryParameters(name)
+                            .map { value -> "${Uri.encode(name)}=${Uri.encode(value)}" }
+                    }
                     .joinToString("&")
             } catch (_: UnsupportedOperationException) {
                 uri.encodedQuery.orEmpty()

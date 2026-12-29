@@ -429,7 +429,6 @@ private class ReplayableSubtitleDataSource(
             val observer = writer?.let { w ->
                 LibassBridge.FontReceiver { name, data ->
                     w.onFontDecoded(name, data)
-                    true
                 }
             }
             scriptOut = if (writer != null) {
@@ -482,7 +481,14 @@ private class ReplayableSubtitleDataSource(
             val activeWriter = writer
             var cacheOutcome = initialCacheSkipReason?.let { "spill:$it" } ?: "memory"
             val payload = if (activeWriter != null && stripResult != null) {
-                when (val committed = activeWriter.finish(strippedBytes, totalWire, SPILL_TO_DISK_THRESHOLD_BYTES)) {
+                when (
+                    val committed = activeWriter.finish(
+                        strippedScriptBytes = strippedBytes,
+                        totalWireBytes = totalWire,
+                        smallInMemoryMaxBytes = SPILL_TO_DISK_THRESHOLD_BYTES,
+                        allFontsComplete = stripResult.allFontsCaptured,
+                    )
+                ) {
                     is AssSidecarDiskCache.CommitResult.CachedOnDisk -> {
                         cacheOutcome = "disk-cached"
                         ReplayPayload.OnDisk(committed.file, committed.length)

@@ -1304,7 +1304,9 @@ internal fun subtitleFontBundles(subtitles: List<PlayerSubtitleInfo>, serverUrl:
  * when stream URLs carry ephemeral session IDs or signed `st=` tokens.
  */
 internal fun subtitleCacheIdentities(subtitles: List<PlayerSubtitleInfo>, serverUrl: String): Map<String, String> {
-    val origin = httpOrigin(serverUrl)?.let { "${it.scheme}://${it.host}:${it.port}" }
+    val parsedUri = android.net.Uri.parse(serverUrl.trim())
+    val basePath = parsedUri.encodedPath?.trimEnd('/').orEmpty()
+    val origin = httpOrigin(serverUrl)?.let { "${it.scheme}://${it.host}:${it.port}$basePath" }
         ?: serverUrl.trimEnd('/').lowercase(java.util.Locale.US)
     return subtitles.mapNotNull { row ->
         if (row.url.isBlank()) return@mapNotNull null

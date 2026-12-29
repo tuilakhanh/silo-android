@@ -280,6 +280,7 @@ public final class LibassBridge {
         public final int decodedFontCount;
         public final long decodedFontBytes;
         public final boolean foundFontsSection;
+        public final boolean allFontsCaptured;
 
         public StripResult(
                 long strippedBytes,
@@ -287,10 +288,21 @@ public final class LibassBridge {
                 long decodedFontBytes,
                 boolean foundFontsSection
         ) {
+            this(strippedBytes, decodedFontCount, decodedFontBytes, foundFontsSection, true);
+        }
+
+        public StripResult(
+                long strippedBytes,
+                int decodedFontCount,
+                long decodedFontBytes,
+                boolean foundFontsSection,
+                boolean allFontsCaptured
+        ) {
             this.strippedBytes = strippedBytes;
             this.decodedFontCount = decodedFontCount;
             this.decodedFontBytes = decodedFontBytes;
             this.foundFontsSection = foundFontsSection;
+            this.allFontsCaptured = allFontsCaptured;
         }
     }
 
@@ -405,14 +417,19 @@ public final class LibassBridge {
         if (!renderingSupported || current == null || current.isRetired()) return null;
         AssFontSession session = current.fontSession;
         long generation = session.currentMediaGeneration();
+        boolean[] allFontsObserved = new boolean[] { true };
         AssInlineFontExtractor.StreamingExtractor extractor =
                 new AssInlineFontExtractor.StreamingExtractor(
                         (name, data) -> {
                             boolean accepted = session.addInlineFontIfCurrent(generation, name, data);
-                            if (cacheObserver != null
-                                    && accepted
-                                    && session.isCurrentGeneration(generation)) {
-                                cacheObserver.addFont(name, data);
+                            // Persistent cache completeness is independent of live-session
+                            // deduplication/budgets so fonts already loaded via MKV or prior
+                            // retries are still persisted alongside the stripped script.
+                            if (cacheObserver != null) {
+                                if (!session.isCurrentGeneration(generation)
+                                        || !cacheObserver.addFont(name, data)) {
+                                    allFontsObserved[0] = false;
+                                }
                             }
                             return accepted;
                         },
@@ -434,11 +451,13 @@ public final class LibassBridge {
             @Override
             public StripResult finishToSink() throws IOException {
                 long written = extractor.finishToSink();
+                boolean complete = extractor.droppedFontCount() == 0 && allFontsObserved[0];
                 return new StripResult(
                         written,
                         extractor.decodedFontCount(),
                         extractor.decodedFontBytes(),
-                        extractor.foundFontsSection()
+                        extractor.foundFontsSection(),
+                        complete
                 );
             }
         };

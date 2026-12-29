@@ -423,6 +423,7 @@ final class AssInlineFontExtractor {
         private boolean currentFontOversized = false;
         private int decodedFontCount = 0;
         private int acceptedFontCount = 0;
+        private int droppedFontCount = 0;
         private long decodedFontBytes = 0L;
         private boolean foundFontsSection = false;
 
@@ -809,18 +810,29 @@ final class AssInlineFontExtractor {
             decodedBuf = Arrays.copyOf(decodedBuf, (int) grown);
         }
 
+        int droppedFontCount() {
+            return droppedFontCount;
+        }
+
         private void flushFont() {
-            if (currentFontOversized || currentFontName == null || currentFontName.isEmpty()) {
+            if (currentFontName == null || currentFontName.isEmpty()) {
+                resetFontAccumulators();
+                return;
+            }
+            if (currentFontOversized) {
+                droppedFontCount++;
                 resetFontAccumulators();
                 return;
             }
             if (carryCount == 1) {
                 // Invalid remainder (size % 4 == 1), matching libass decode_font.
+                droppedFontCount++;
                 resetFontAccumulators();
                 return;
             }
             if (carryCount == 2) {
                 if (decodedLen + 1 > maxSingleFontBytes) {
+                    droppedFontCount++;
                     resetFontAccumulators();
                     return;
                 }
@@ -831,6 +843,7 @@ final class AssInlineFontExtractor {
                 decodedBuf[decodedLen++] = (byte) (value >>> 16);
             } else if (carryCount == 3) {
                 if (decodedLen + 2 > maxSingleFontBytes) {
+                    droppedFontCount++;
                     resetFontAccumulators();
                     return;
                 }
@@ -843,6 +856,9 @@ final class AssInlineFontExtractor {
                 decodedBuf[decodedLen++] = (byte) (value >>> 8);
             }
             if (decodedLen == 0 || decodedLen > maxSingleFontBytes) {
+                if (decodedLen > maxSingleFontBytes) {
+                    droppedFontCount++;
+                }
                 resetFontAccumulators();
                 return;
             }
