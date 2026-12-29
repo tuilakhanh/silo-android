@@ -450,12 +450,20 @@ class SubtitleManager(
         rightPx: Int = subtitleView.paddingRight,
         topPx: Int = 0,
     ) {
-        if (subtitleView.paddingBottom != liftPx || subtitleView.paddingRight != rightPx || coveredTopPx != topPx) {
+        val paddingChanged =
+            subtitleView.paddingBottom != liftPx ||
+                subtitleView.paddingRight != rightPx ||
+                coveredTopPx != topPx
+        if (paddingChanged) {
             coveredTopPx = topPx
             subtitleView.setPadding(subtitleView.paddingLeft, subtitleView.paddingTop, rightPx, liftPx)
-            videoRectSyncs.values.forEach { it.onCanvasPadded(subtitleView) }
         }
-        libassBridge?.fitOverlayAboveHostPadding(subtitleView)
+        val overlayParamsChanged = libassBridge?.fitOverlayAboveHostPadding(subtitleView) == true
+        val overlayMismatch = libassBridge?.overlayLayoutMatches(subtitleView) == false
+        val needsRelayout = paddingChanged || overlayParamsChanged || overlayMismatch
+        if (needsRelayout) {
+            videoRectSyncs.values.forEach { it.onCanvasPadded(subtitleView, forceRelayout = true) }
+        }
     }
 
     /**
@@ -1961,8 +1969,30 @@ private class SubtitleVideoRectSync(
         }
     }
 
-    fun onCanvasPadded(subtitleView: SubtitleView) {
-        if (playerViewRef.get()?.subtitleView === subtitleView) placeSecondaryCuesAgain()
+    fun onCanvasPadded(subtitleView: SubtitleView, forceRelayout: Boolean = false) {
+        if (playerViewRef.get()?.subtitleView !== subtitleView) return
+        placeSecondaryCuesAgain()
+        if (!forceRelayout || isDisposed) return
+        val requested = requestedCanvas
+        if (requested != null) {
+            placeSubtitleCanvas(
+                subtitleView = subtitleView,
+                width = requested.width,
+                height = requested.height,
+                leftMargin = requested.leftMargin,
+                topMargin = requested.topMargin,
+                force = true,
+            )
+        } else if (subtitleView.width > 0 && subtitleView.height > 0) {
+            placeSubtitleCanvas(
+                subtitleView = subtitleView,
+                width = subtitleView.width,
+                height = subtitleView.height,
+                leftMargin = subtitleView.left,
+                topMargin = subtitleView.top,
+                force = true,
+            )
+        }
     }
 
     /** The second subtitle is placed by measuring the first on the canvas, so another canvas size moves it. */
@@ -2032,7 +2062,8 @@ private class SubtitleVideoRectSync(
                     playerBottomInParentSpace > parentHeight
                 )
         ) {
-            val overlayMoved = libassBridge?.fillHost() == true
+            val overlayMoved = libassBridge?.fillHost() == true ||
+                libassBridge?.overlayLayoutMatches(subtitleView) == false
             applyLayoutParams(
                 subtitleView = subtitleView,
                 width = FrameLayout.LayoutParams.MATCH_PARENT,
@@ -2103,12 +2134,12 @@ private class SubtitleVideoRectSync(
         // one ancestor in the way.
         setContentFrameClipping(clipped = rect.top + rect.height <= parentHeight && !overlayOverflows)
         setCanvasClipping(subtitleView, clipped = !overlayOverflows)
-        val overlayMoved = if (overlayRect == null) {
+        val overlayMoved = (if (overlayRect == null) {
             libassBridge?.fillHost() == true
         } else {
             // The bridge scales this frame above the TV controls on layout.
             libassBridge.placeOverlay(overlayRect.left, overlayRect.top, overlayRect.width, overlayRect.height)
-        }
+        }) || libassBridge?.overlayLayoutMatches(subtitleView) == false
         applyLayoutParams(
             subtitleView = subtitleView,
             width = rect.width,
@@ -2342,17 +2373,28 @@ private class SubtitleVideoRectSync(
                 pendingCanvasPlacement = false
                 val forced = pendingCanvasPlacementForced
                 pendingCanvasPlacementForced = false
+                val latest = requestedCanvas
+                val targetWidth = latest?.width ?: width
+                val targetHeight = latest?.height ?: height
+                val targetLeft = latest?.leftMargin ?: leftMargin
+                val targetTop = latest?.topMargin ?: topMargin
+                val overlayMismatch = (subtitleView as? SubtitleView)
+                    ?.let { libassBridge?.overlayLayoutMatches(it) == false } == true
                 if (
                     !isDisposed &&
                     subtitleView.isAttachedToWindow &&
-                    (forced || !subtitleLayoutMatches(subtitleView, width, height, leftMargin, topMargin))
+                    (
+                        forced ||
+                            overlayMismatch ||
+                            !subtitleLayoutMatches(subtitleView, targetWidth, targetHeight, targetLeft, targetTop)
+                        )
                 ) {
                     measureAndLayoutSubtitleCanvas(
                         subtitleView,
-                        width,
-                        height,
-                        leftMargin,
-                        topMargin,
+                        targetWidth,
+                        targetHeight,
+                        targetLeft,
+                        targetTop,
                     )
                 }
             }

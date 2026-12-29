@@ -373,20 +373,27 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         super.onSizeChanged(w, h, oldw, oldh);
         if (w <= 0 || h <= 0) return;
         AssOverlayRenderConfig.RenderSize capped = renderConfig.computeRenderSize(w, h);
-        if (capped.width > 0 && capped.height > 0
-                && (capped.width != fixedSurfaceWidth || capped.height != fixedSurfaceHeight)) {
-            int targetW = capped.width;
-            int targetH = capped.height;
+        boolean needsDownscale = capped.width > 0 && capped.height > 0
+                && (capped.width < w || capped.height < h);
+        int targetW = needsDownscale ? capped.width : 0;
+        int targetH = needsDownscale ? capped.height : 0;
+        if (targetW != fixedSurfaceWidth || targetH != fixedSurfaceHeight) {
             fixedSurfaceWidth = targetW;
             fixedSurfaceHeight = targetH;
+            Runnable apply = () -> {
+                if (detached || fixedSurfaceWidth != targetW || fixedSurfaceHeight != targetH) {
+                    return;
+                }
+                if (targetW > 0 && targetH > 0) {
+                    getHolder().setFixedSize(targetW, targetH);
+                } else {
+                    getHolder().setSizeFromLayout();
+                }
+            };
             if (isInLayout()) {
-                post(() -> {
-                    if (!detached && fixedSurfaceWidth == targetW && fixedSurfaceHeight == targetH) {
-                        getHolder().setFixedSize(targetW, targetH);
-                    }
-                });
+                post(apply);
             } else {
-                getHolder().setFixedSize(targetW, targetH);
+                apply.run();
             }
         }
     }

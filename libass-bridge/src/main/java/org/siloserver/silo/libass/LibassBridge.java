@@ -991,6 +991,7 @@ public final class LibassBridge {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
             );
+            params.bottomMargin = -Math.max(0, host.getPaddingBottom());
             // Index zero keeps Media3 text cues above libass if a malformed
             // stream exposes both representations at once.
             host.addView(overlay, 0, params);
@@ -1025,6 +1026,7 @@ public final class LibassBridge {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
             );
+            params.bottomMargin = -Math.max(0, host.getPaddingBottom());
             // Index zero keeps Media3 text cues above libass if a malformed
             // stream exposes both representations at once.
             host.addView(overlay, 0, params);
@@ -1103,47 +1105,119 @@ public final class LibassBridge {
      * that padding. Writes only what changed, so calling it from the host's
      * layout listener settles.
      */
-    public void fitOverlayAboveHostPadding(SubtitleView host) {
-        if (!renderingSupported) return;
+    public boolean fitOverlayAboveHostPadding(SubtitleView host) {
+        if (!renderingSupported) return false;
         FrameSyncedAssOverlayView frameOverlay = findFrameOverlay(host);
         if (frameOverlay != null) {
-            fitOverlayAboveHostPadding(host, frameOverlay);
-            return;
+            return fitOverlayAboveHostPadding(host, frameOverlay);
         }
         AssSubtitleView overlay = findLegacyOverlay(host);
-        if (overlay != null) fitOverlayAboveHostPadding(host, overlay);
+        return overlay != null && fitOverlayAboveHostPadding(host, overlay);
     }
 
-    private static void fitOverlayAboveHostPadding(SubtitleView host, View overlay) {
+    /**
+     * Returns whether the attached libass overlay's laid-out bounds match its
+     * current {@link FrameLayout.LayoutParams} inside {@code host}.
+     *
+     * Compose's {@code AndroidView} can drop {@code requestLayout()} calls from
+     * {@code SubtitleView.setPadding} or child param updates when the host's
+     * own bounds already match; checking the overlay child directly lets
+     * {@code SubtitleVideoRectSync} detect and correct a stuck overlay after
+     * OSD lift or Fit/Fill transitions.
+     */
+    public boolean overlayLayoutMatches(SubtitleView host) {
+        if (!renderingSupported || host == null) return true;
+        int hostWidth = host.getWidth();
+        int hostHeight = host.getHeight();
+        if (hostWidth <= 0 || hostHeight <= 0) return true;
+        View overlay = findFrameOverlay(host);
+        if (overlay == null) {
+            overlay = findLegacyOverlay(host);
+        }
+        if (overlay == null || overlay.getVisibility() == View.GONE) return true;
+        if (!(overlay.getLayoutParams() instanceof FrameLayout.LayoutParams)) return true;
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) overlay.getLayoutParams();
+        int expectedWidth;
+        if (params.width == ViewGroup.LayoutParams.MATCH_PARENT) {
+            expectedWidth = Math.max(
+                    0,
+                    hostWidth - host.getPaddingLeft() - host.getPaddingRight()
+                            - params.leftMargin - params.rightMargin
+            );
+        } else if (params.width >= 0) {
+            expectedWidth = params.width;
+        } else {
+            return true;
+        }
+        int expectedHeight;
+        if (params.height == ViewGroup.LayoutParams.MATCH_PARENT) {
+            expectedHeight = Math.max(
+                    0,
+                    hostHeight - host.getPaddingTop() - host.getPaddingBottom()
+                            - params.topMargin - params.bottomMargin
+            );
+        } else if (params.height >= 0) {
+            expectedHeight = params.height;
+        } else {
+            return true;
+        }
+        int expectedLeft = host.getPaddingLeft() + params.leftMargin;
+        int expectedTop = host.getPaddingTop() + params.topMargin;
+        return overlay.getWidth() == expectedWidth
+                && overlay.getHeight() == expectedHeight
+                && overlay.getLeft() == expectedLeft
+                && overlay.getTop() == expectedTop;
+    }
+
+    private static boolean fitOverlayAboveHostPadding(SubtitleView host, View overlay) {
         int padding = Math.max(0, host.getPaddingBottom());
+        boolean marginChanged = false;
+        ViewGroup.MarginLayoutParams marginParams = null;
         if (overlay.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
-            ViewGroup.MarginLayoutParams params =
-                    (ViewGroup.MarginLayoutParams) overlay.getLayoutParams();
-            if (params.bottomMargin != -padding) {
-                params.bottomMargin = -padding;
-                overlay.setLayoutParams(params);
+            marginParams = (ViewGroup.MarginLayoutParams) overlay.getLayoutParams();
+            if (marginParams.bottomMargin != -padding) {
+                marginParams.bottomMargin = -padding;
+                marginChanged = true;
+                if (overlay.isInLayout()) {
+                    overlay.post(() -> {
+                        if (overlay.isAttachedToWindow()) {
+                            overlay.requestLayout();
+                        }
+                    });
+                } else {
+                    overlay.setLayoutParams(marginParams);
+                }
             }
         }
-        // The margin keeps the overlay's laid-out height independent of the
-        // padding, so its current bounds are the ones being scaled. Before
-        // the first layout they are empty; the overlay's layout listener
-        // fits it again once they exist.
+        // Derive the unpadded overlay height from its target LayoutParams and
+        // host height rather than overlay.getHeight(), which may temporarily
+        // lag behind padding/margin updates before the next layout pass.
+        int hostHeight = host.getHeight();
+        int unpaddedHeight;
+        int overlayTop;
+        if (marginParams != null && marginParams.height > 0) {
+            unpaddedHeight = marginParams.height;
+            overlayTop = host.getPaddingTop() + marginParams.topMargin;
+        } else {
+            unpaddedHeight = hostHeight;
+            overlayTop = 0;
+        }
         float scale = 1f;
-        int height = overlay.getHeight();
-        if (padding > 0 && height > 0) {
-            int available = host.getHeight() - padding - overlay.getTop();
-            scale = Math.max(0f, Math.min(1f, available / (float) height));
+        if (padding > 0 && hostHeight > 0 && unpaddedHeight > 0) {
+            int available = hostHeight - padding - overlayTop;
+            scale = Math.max(0f, Math.min(1f, available / (float) unpaddedHeight));
         }
         if (overlay instanceof FrameSyncedAssOverlayView) {
             // SurfaceView ignores or glitches under View.setScaleX/Y on some TV
             // compositors; apply the exact top-center scale in our GL shader.
             ((FrameSyncedAssOverlayView) overlay).setLiftScale(scale);
-            return;
+            return marginChanged;
         }
         overlay.setPivotX(overlay.getWidth() / 2f);
         overlay.setPivotY(0f);
         if (overlay.getScaleX() != scale) overlay.setScaleX(scale);
         if (overlay.getScaleY() != scale) overlay.setScaleY(scale);
+        return marginChanged;
     }
 
     private static AssSubtitleView findLegacyOverlay(SubtitleView host) {
@@ -1209,6 +1283,9 @@ public final class LibassBridge {
         if (params.width == targetWidth && params.height == targetHeight
                 && params.leftMargin == targetLeft && params.topMargin == targetTop
                 && params.gravity == targetGravity) {
+            if (host instanceof SubtitleView) {
+                return fitOverlayAboveHostPadding((SubtitleView) host, overlay);
+            }
             return false;
         }
         params.width = targetWidth;
@@ -1217,7 +1294,18 @@ public final class LibassBridge {
         params.topMargin = targetTop;
         // LEFT, not START: the margins are physical offsets from the video.
         params.gravity = targetGravity;
-        overlay.setLayoutParams(params);
+        if (overlay.isInLayout()) {
+            overlay.post(() -> {
+                if (overlay.isAttachedToWindow()) {
+                    overlay.requestLayout();
+                }
+            });
+        } else {
+            overlay.setLayoutParams(params);
+        }
+        if (host instanceof SubtitleView) {
+            fitOverlayAboveHostPadding((SubtitleView) host, overlay);
+        }
         return true;
     }
 
