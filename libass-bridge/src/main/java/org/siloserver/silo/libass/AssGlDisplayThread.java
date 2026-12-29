@@ -132,6 +132,12 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         );
 
         /**
+         * Immediately cancels any in-flight urgent waits so teardown does not
+         * stall behind {@link #acquireFrame}. Safe to invoke from any thread.
+         */
+        void cancelPendingWork();
+
+        /**
          * Stops the background worker and releases its shared EGL context.
          * Returns {@code true} if the worker confirmed teardown completed;
          * {@code false} if waiting timed out so the display thread avoids
@@ -153,16 +159,17 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
     }
 
     private final Surface surface;
-    private final FrameSource frameSource;
+    private final java.util.function.Supplier<FrameSource> frameSourceFactory;
     private final java.util.function.LongSupplier subtitleOffsetUs;
     private final Runnable onFatalGlFailure;
     private final AtomicReference<FrameRequest> pendingRequest = new AtomicReference<>(null);
     private final ConcurrentLinkedQueue<int[]> deferredDeleteTextures = new ConcurrentLinkedQueue<>();
-    private final CountDownLatch releaseLatch = new CountDownLatch(1);
+    private final CountDownLatch surfaceDetachedLatch = new CountDownLatch(1);
     private final int[] queryScratch = new int[1];
     private final int[] uploadTexScratch = new int[1];
 
-    private Handler handler;
+    private volatile Handler handler;
+    private volatile FrameSource activeFrameSource;
     private volatile boolean released = false;
     private volatile int requestedSurfaceWidth;
     private volatile int requestedSurfaceHeight;
@@ -203,7 +210,7 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             float initialBrightness,
             float initialLiftScale,
             boolean initialHidden,
-            FrameSource frameSource,
+            java.util.function.Supplier<FrameSource> frameSourceFactory,
             java.util.function.LongSupplier subtitleOffsetUs,
             Runnable onFatalGlFailure
     ) {
@@ -214,7 +221,7 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         this.brightness = initialBrightness;
         this.liftScale = initialLiftScale;
         this.hidden = initialHidden;
-        this.frameSource = frameSource;
+        this.frameSourceFactory = frameSourceFactory;
         this.subtitleOffsetUs = subtitleOffsetUs;
         this.onFatalGlFailure = onFatalGlFailure;
     }
@@ -305,13 +312,17 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         if (released) return;
         released = true;
         pendingRequest.set(null);
+        FrameSource source = activeFrameSource;
+        if (source != null) {
+            source.cancelPendingWork();
+        }
         Handler h = handler;
         if (h != null) {
             h.removeCallbacksAndMessages(null);
             h.sendEmptyMessage(MSG_RELEASE);
             try {
-                if (!releaseLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-                    Log.w(TAG, "Timed out waiting for ASS GL display thread teardown");
+                if (!surfaceDetachedLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                    Log.w(TAG, "Timed out waiting for ASS GL window surface detach");
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -323,8 +334,8 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
     @Override
     public boolean handleMessage(Message msg) {
         if (msg.what == MSG_RELEASE) {
-            teardownGl();
-            releaseLatch.countDown();
+            teardownGl(/* signalSurfaceDetached= */ true);
+            surfaceDetachedLatch.countDown();
             return true;
         }
         if (released) {
@@ -340,7 +351,10 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                     break;
                 case MSG_INVALIDATE:
                     forceNextFresh = true;
-                    frameSource.onInvalidated();
+                    FrameSource source = activeFrameSource;
+                    if (source != null) {
+                        source.onInvalidated();
+                    }
                     break;
                 case MSG_REDRAW_CURRENT:
                     handleRedrawCurrent();
@@ -405,14 +419,21 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         glReady = true;
         forceNextFresh = true;
 
-        frameSource.onGlReady(
+        FrameSource source = frameSourceFactory.get();
+        activeFrameSource = source;
+        if (released) {
+            source.cancelPendingWork();
+            teardownGl(/* signalSurfaceDetached= */ true);
+            return;
+        }
+        source.onGlReady(
                 eglDisplay,
                 eglConfig,
                 eglContext,
                 supportsUnpackSubimage
         );
         if (currentSurfaceWidth > 0 && currentSurfaceHeight > 0) {
-            frameSource.onSurfaceSizeChanged(currentSurfaceWidth, currentSurfaceHeight);
+            source.onSurfaceSizeChanged(currentSurfaceWidth, currentSurfaceHeight);
         }
 
         // Clear initial surface cleanly to transparent so no garbage buffer is shown.
@@ -532,7 +553,10 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         currentSurfaceWidth = w;
         currentSurfaceHeight = h;
         matchBufferSize(w, h);
-        frameSource.onSurfaceSizeChanged(w, h);
+        FrameSource source = activeFrameSource;
+        if (source != null) {
+            source.onSurfaceSizeChanged(w, h);
+        }
         forceNextFresh = true;
         handleRedrawCurrent();
     }
@@ -606,7 +630,9 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             return;
         }
 
-        FrameLookup lookup = frameSource.acquireFrame(
+        FrameSource source = activeFrameSource;
+        if (source == null) return;
+        FrameLookup lookup = source.acquireFrame(
                 request.videoPtsUs,
                 assTimeMs,
                 request.releaseTimeNs,
@@ -614,6 +640,13 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                 currentSurfaceHeight,
                 forceFresh
         );
+
+        if (released) {
+            if (lookup != null && lookup.frame != null) {
+                lookup.frame.releaseOnGlThread();
+            }
+            return;
+        }
 
         float curBrightness = brightness;
         float curLift = liftScale;
@@ -715,10 +748,13 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         }
 
         GLES20.glDisableVertexAttribArray(aPositionLoc);
-        surfaceHasContent = true;
-        lastDrawnBrightness = curBrightness;
-        lastDrawnLiftScale = curLift;
-        swapBuffers(releaseTimeNs);
+        if (swapBuffers(releaseTimeNs)) {
+            surfaceHasContent = true;
+            lastDrawnBrightness = curBrightness;
+            lastDrawnLiftScale = curLift;
+        } else {
+            surfaceHasContent = false;
+        }
     }
 
     private int uploadAlphaBitmap(Bitmap bitmap) {
@@ -741,12 +777,13 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
             GLES20.glViewport(0, 0, currentSurfaceWidth, currentSurfaceHeight);
         }
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-        surfaceHasContent = false;
-        swapBuffers(releaseTimeNs);
+        if (swapBuffers(releaseTimeNs)) {
+            surfaceHasContent = false;
+        }
     }
 
-    private void swapBuffers(long releaseTimeNs) {
-        if (eglSurface == EGL14.EGL_NO_SURFACE || !surface.isValid()) return;
+    private boolean swapBuffers(long releaseTimeNs) {
+        if (released || eglSurface == EGL14.EGL_NO_SURFACE || !surface.isValid()) return false;
         if (releaseTimeNs != C.TIME_UNSET && releaseTimeNs > 0L) {
             EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, releaseTimeNs);
         }
@@ -756,7 +793,9 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
                 throw new IllegalStateException("EGL_CONTEXT_LOST during swap");
             }
             Log.w(TAG, "eglSwapBuffers failed: 0x" + Integer.toHexString(err));
+            return false;
         }
+        return true;
     }
 
     private void drainDeferredDeletes() {
@@ -770,7 +809,7 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
     }
 
     private void handleGlFailure() {
-        teardownGl();
+        teardownGl(/* signalSurfaceDetached= */ false);
         glRestartCount++;
         if (glRestartCount <= MAX_GL_RESTARTS && !released && surface.isValid()) {
             Log.w(TAG, "Restarting ASS GL context (attempt " + glRestartCount + "/" + MAX_GL_RESTARTS + ")");
@@ -785,8 +824,12 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         }
     }
 
-    private void teardownGl() {
-        boolean workerStoppedCleanly = frameSource.onGlTearingDown();
+    private void teardownGl(boolean signalSurfaceDetached) {
+        FrameSource source = activeFrameSource;
+        activeFrameSource = null;
+        if (source != null) {
+            source.cancelPendingWork();
+        }
         if (glReady) {
             drainDeferredDeletes();
             lastPresentedFrame.releaseOnGlThread();
@@ -803,18 +846,29 @@ final class AssGlDisplayThread extends HandlerThread implements Handler.Callback
         glReady = false;
         surfaceHasContent = false;
 
+        // Detach and destroy the window EGLSurface BEFORE waiting on the
+        // prerender worker so SurfaceHolder.Callback.surfaceDestroyed() never
+        // stalls behind a heavy libass rasterization frame.
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglInitialized) {
+            EGL14.eglMakeCurrent(
+                    eglDisplay,
+                    EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_CONTEXT
+            );
+            if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, eglSurface);
+                eglSurface = EGL14.EGL_NO_SURFACE;
+            }
+        }
+        if (signalSurfaceDetached) {
+            surfaceDetachedLatch.countDown();
+        }
+
+        boolean workerStoppedCleanly = source == null || source.onGlTearingDown();
+
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             if (eglInitialized) {
-                EGL14.eglMakeCurrent(
-                        eglDisplay,
-                        EGL14.EGL_NO_SURFACE,
-                        EGL14.EGL_NO_SURFACE,
-                        EGL14.EGL_NO_CONTEXT
-                );
-                if (eglSurface != EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglDestroySurface(eglDisplay, eglSurface);
-                    eglSurface = EGL14.EGL_NO_SURFACE;
-                }
                 if (workerStoppedCleanly) {
                     if (eglContext != EGL14.EGL_NO_CONTEXT) {
                         EGL14.eglDestroyContext(eglDisplay, eglContext);

@@ -53,13 +53,13 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
 
     private ExoPlayer attachedPlayer;
     private boolean listenersRegistered = false;
-    private AssGlDisplayThread displayThread;
+    private volatile AssGlDisplayThread displayThread;
     private int fixedSurfaceWidth = 0;
     private int fixedSurfaceHeight = 0;
     private float brightness = 1f;
     private float liftScale = 1f;
     private volatile boolean overlayHidden = false;
-    private boolean detached = false;
+    private volatile boolean detached = false;
     private boolean pollingBufferedPosition = false;
     private volatile long lastPipDispatchNs = 0L;
     private volatile long lastTunneledDispatchNs = 0L;
@@ -442,21 +442,28 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
             }
         });
         AssGlDisplayThread[] threadHolder = new AssGlDisplayThread[1];
-        AssGlDisplayThread.FrameSource frameSource = new AssPrerenderThread(
-                assHandler,
-                renderConfig,
-                subtitleOffsetUs,
-                bufferedPositionUs::get,
-                playing::get,
-                reducedPowerMode::get,
-                textureIds -> {
-                    AssGlDisplayThread active = threadHolder[0];
-                    if (active != null) {
-                        active.enqueueTextureDelete(textureIds);
-                    }
-                },
-                stats
-        );
+        java.util.function.Supplier<AssGlDisplayThread.FrameSource> frameSourceFactory =
+                () -> new AssPrerenderThread(
+                        assHandler,
+                        renderConfig,
+                        subtitleOffsetUs,
+                        bufferedPositionUs::get,
+                        playing::get,
+                        reducedPowerMode::get,
+                        textureIds -> {
+                            AssGlDisplayThread active = threadHolder[0];
+                            if (active != null) {
+                                active.enqueueTextureDelete(textureIds);
+                            }
+                        },
+                        videoPtsUs -> {
+                            AssGlDisplayThread active = threadHolder[0];
+                            if (active != null) {
+                                active.requestFrame(videoPtsUs, C.TIME_UNSET, false);
+                            }
+                        },
+                        stats
+                );
         AssGlDisplayThread thread = new AssGlDisplayThread(
                 surface,
                 width,
@@ -464,13 +471,13 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
                 brightness,
                 liftScale,
                 overlayHidden,
-                frameSource,
+                frameSourceFactory,
                 subtitleOffsetUs,
                 fatalCallback
         );
         threadHolder[0] = thread;
-        displayThread = thread;
         thread.startAndInit();
+        displayThread = thread;
         redrawCurrentPosition(true);
     }
 

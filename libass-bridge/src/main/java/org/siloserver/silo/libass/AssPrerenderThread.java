@@ -52,7 +52,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private static final int MSG_STOP = 5;
 
     private static final long URGENT_WAIT_MS = 250L;
-    private static final long STOP_WAIT_MS = 1_000L;
+    private static final long STOP_WAIT_MS = 350L;
     private static final int MISPREDICTION_PAUSE_THRESHOLD = 4;
     private static final long SPECULATION_PAUSE_NS = 5_000_000_000L;
     private static final int MAX_LOOKAHEAD_STEPS_PER_BURST = 6;
@@ -64,6 +64,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         final int surfaceWidth;
         final int surfaceHeight;
         final boolean forceFresh;
+        final boolean wakeOnLateResult;
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicBoolean timedOut = new AtomicBoolean(false);
         final AtomicReference<SubtitleFrame> result = new AtomicReference<>(null);
@@ -73,13 +74,15 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
                 long assTimeMs,
                 int surfaceWidth,
                 int surfaceHeight,
-                boolean forceFresh
+                boolean forceFresh,
+                boolean wakeOnLateResult
         ) {
             this.videoPtsUs = videoPtsUs;
             this.assTimeMs = assTimeMs;
             this.surfaceWidth = surfaceWidth;
             this.surfaceHeight = surfaceHeight;
             this.forceFresh = forceFresh;
+            this.wakeOnLateResult = wakeOnLateResult;
         }
     }
 
@@ -90,15 +93,17 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     private final BooleanSupplier isPlaying;
     private final BooleanSupplier reducedPowerMode;
     private final Consumer<int[]> deferredTextureDeleter;
+    private final java.util.function.LongConsumer onLateUrgentReady;
     private final OverlayFrameStats stats;
 
     private final FrameIntervalEstimator intervalEstimator = new FrameIntervalEstimator();
     private final AdaptiveSubtitleLevelController levelController = new AdaptiveSubtitleLevelController();
     private final SubtitleFrameQueue<SubtitleFrame> frameQueue;
     private final AtomicReference<UrgentRequest> pendingUrgent = new AtomicReference<>(null);
+    private final AtomicReference<UrgentRequest> inFlightUrgent = new AtomicReference<>(null);
 
     private HandlerThread workerThread;
-    private Handler workerHandler;
+    private volatile Handler workerHandler;
     private volatile boolean stopping = false;
     private volatile int surfaceWidth = 0;
     private volatile int surfaceHeight = 0;
@@ -129,6 +134,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             BooleanSupplier isPlaying,
             BooleanSupplier reducedPowerMode,
             Consumer<int[]> deferredTextureDeleter,
+            java.util.function.LongConsumer onLateUrgentReady,
             OverlayFrameStats stats
     ) {
         this.assHandler = assHandler;
@@ -138,6 +144,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         this.isPlaying = isPlaying;
         this.reducedPowerMode = reducedPowerMode;
         this.deferredTextureDeleter = deferredTextureDeleter;
+        this.onLateUrgentReady = onLateUrgentReady;
         this.stats = stats;
         this.frameQueue = new SubtitleFrameQueue<>(frame -> frame.release(deferredTextureDeleter));
     }
@@ -254,13 +261,24 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         }
 
         // Queue miss or forced fresh render: preempt lookahead with an urgent synchronous render.
-        UrgentRequest urgent = new UrgentRequest(videoPtsUs, assTimeMs, width, height, forceFresh);
+        boolean wakeOnLate = !livePlaybackFrame;
+        UrgentRequest urgent = new UrgentRequest(
+                videoPtsUs,
+                assTimeMs,
+                width,
+                height,
+                forceFresh,
+                wakeOnLate
+        );
         UrgentRequest displaced = pendingUrgent.getAndSet(urgent);
         if (displaced != null) {
+            displaced.timedOut.set(true);
             displaced.latch.countDown();
         }
+        inFlightUrgent.set(urgent);
         Handler h = workerHandler;
         if (h == null || stopping) {
+            inFlightUrgent.compareAndSet(urgent, null);
             return AssGlDisplayThread.FrameLookup.EMPTY;
         }
         h.removeMessages(MSG_URGENT);
@@ -283,6 +301,16 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
                 lateResult.release(deferredTextureDeleter);
             }
             return AssGlDisplayThread.FrameLookup.UNCHANGED;
+        } finally {
+            inFlightUrgent.compareAndSet(urgent, null);
+        }
+
+        if (stopping) {
+            SubtitleFrame lateResult = urgent.result.getAndSet(null);
+            if (lateResult != null) {
+                lateResult.release(deferredTextureDeleter);
+            }
+            return AssGlDisplayThread.FrameLookup.EMPTY;
         }
 
         if (livePlaybackFrame && System.nanoTime() > releaseTimeNs) {
@@ -297,12 +325,23 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     }
 
     @Override
-    public boolean onGlTearingDown() {
+    public void cancelPendingWork() {
         stopping = true;
         UrgentRequest stray = pendingUrgent.getAndSet(null);
         if (stray != null) {
+            stray.timedOut.set(true);
             stray.latch.countDown();
         }
+        UrgentRequest inFlight = inFlightUrgent.getAndSet(null);
+        if (inFlight != null) {
+            inFlight.timedOut.set(true);
+            inFlight.latch.countDown();
+        }
+    }
+
+    @Override
+    public boolean onGlTearingDown() {
+        cancelPendingWork();
         boolean stoppedCleanly = true;
         Handler h = workerHandler;
         if (h != null) {
@@ -425,7 +464,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
         UrgentRequest request = pendingUrgent.getAndSet(null);
         if (request == null) return;
         try {
-            if (request.timedOut.get()) {
+            if (stopping || (request.timedOut.get() && !request.wakeOnLateResult)) {
                 return;
             }
             SubtitleFrame rendered = renderSingleFrame(
@@ -441,7 +480,13 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             if (request.timedOut.get()) {
                 SubtitleFrame unclaimed = request.result.getAndSet(null);
                 if (unclaimed != null) {
-                    releaseFrameOnWorker(unclaimed);
+                    if (request.wakeOnLateResult && !stopping && onLateUrgentReady != null) {
+                        frameQueue.offer(request.videoPtsUs, unclaimed, unclaimed.estimatedBytes);
+                        publishQueueMetrics();
+                        onLateUrgentReady.accept(request.videoPtsUs);
+                    } else {
+                        releaseFrameOnWorker(unclaimed);
+                    }
                 }
             }
         } finally {
