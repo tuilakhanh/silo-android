@@ -35,6 +35,8 @@ import androidx.media3.extractor.text.DefaultSubtitleParserFactory;
 import androidx.media3.extractor.text.SubtitleParser;
 import androidx.media3.ui.SubtitleView;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.List;
@@ -282,10 +284,270 @@ public final class LibassBridge {
                 && MimeTypes.VIDEO_MATROSKA.equals(format.containerMimeType);
     }
 
+    private static final androidx.media3.common.util.Consumer<CuesWithTiming> NOOP_CUES_CONSUMER =
+            cues -> {};
+
     /** Takes the fonts attached to one video; see {@link #fontReceiver}. */
     public interface FontReceiver {
         /** Returns false once the video is gone, when no more of its fonts are needed. */
         boolean addFont(String name, byte[] data);
+    }
+
+    /** Summary produced after streaming an external ASS script through {@link InlineFontStreamStripper}. */
+    public static final class StripResult {
+        public final long strippedBytes;
+        public final int decodedFontCount;
+        public final long decodedFontBytes;
+        public final boolean foundFontsSection;
+        public final boolean allFontsCaptured;
+
+        public StripResult(
+                long strippedBytes,
+                int decodedFontCount,
+                long decodedFontBytes,
+                boolean foundFontsSection
+        ) {
+            this(strippedBytes, decodedFontCount, decodedFontBytes, foundFontsSection, true);
+        }
+
+        public StripResult(
+                long strippedBytes,
+                int decodedFontCount,
+                long decodedFontBytes,
+                boolean foundFontsSection,
+                boolean allFontsCaptured
+        ) {
+            this.strippedBytes = strippedBytes;
+            this.decodedFontCount = decodedFontCount;
+            this.decodedFontBytes = decodedFontBytes;
+            this.foundFontsSection = foundFontsSection;
+            this.allFontsCaptured = allFontsCaptured;
+        }
+    }
+
+    /**
+     * Streaming extractor that pulls inline {@code [Fonts]} out of a sidecar
+     * ASS byte stream as chunks arrive from the network, writing the stripped
+     * script either to an {@link OutputStream} (constant heap) or returning it
+     * as a {@code byte[]}.
+     */
+    public interface InlineFontStreamStripper {
+        void feed(byte[] chunk, int offset, int length) throws IOException;
+
+        byte[] finish() throws IOException;
+
+        StripResult finishToSink() throws IOException;
+    }
+
+    /**
+     * Line-aligned chunk consumer that streams stripped ASS/SSA script chunks
+     * directly into libass's native {@code ass_process_data} without buffering
+     * the whole script in Java heap.
+     */
+    public interface StreamingAssSink {
+        void feed(byte[] data, int offset, int length);
+
+        void finish();
+    }
+
+    /**
+     * Opens a streaming libass script sink for a sidecar ASS/SSA track, or
+     * returns {@code null} when native libass rendering is unavailable or
+     * currently retiring so callers fall back to Media3's stock extractor.
+     */
+    public StreamingAssSink openStreamingAssSink(Format format) {
+        ManagedHandler current = currentHandler();
+        if (!renderingSupported
+                || current == null
+                || current.isRetired()
+                || format == null
+                || !MimeTypes.TEXT_SSA.equals(format.sampleMimeType)
+                || isUnsupportedEmbeddedAss(format)) {
+            return null;
+        }
+        long generation = current.fontSession.currentMediaGeneration();
+        SubtitleParser parser;
+        try {
+            parser = current.assFactory.create(format);
+        } catch (IllegalStateException retiredRace) {
+            if (current.isRetired()) {
+                return null;
+            }
+            throw retiredRace;
+        }
+        return new StreamingAssSink() {
+            @Override
+            public void feed(byte[] data, int offset, int length) {
+                if (data == null || length <= 0) {
+                    return;
+                }
+                synchronized (current.nativeHandlesLock) {
+                    if (current.isRetired()
+                            || !current.fontSession.isCurrentGeneration(generation)) {
+                        return;
+                    }
+                    parser.parse(
+                            data,
+                            offset,
+                            length,
+                            SubtitleParser.OutputOptions.allCues(),
+                            NOOP_CUES_CONSUMER
+                    );
+                }
+            }
+
+            @Override
+            public void finish() {
+                if (current.fontSession.isCurrentGeneration(generation)) {
+                    notifySidecarScriptLoaded();
+                }
+            }
+        };
+    }
+
+    /**
+     * Captures the active handler and media generation up front before an
+     * asynchronous sidecar HTTP open begins, so slow responses from a retired
+     * media item can never inject fonts into a replacement item's session.
+     */
+    public static final class SidecarLoadScope {
+        private final ManagedHandler managed;
+        private final long generation;
+
+        private SidecarLoadScope(ManagedHandler managed, long generation) {
+            this.managed = managed;
+            this.generation = generation;
+        }
+
+        public boolean isActive() {
+            return managed != null
+                    && !managed.isRetired()
+                    && managed.fontSession.isCurrentGeneration(generation);
+        }
+
+        public FontReceiver inlineFontReceiver() {
+            if (!isActive()) {
+                return (name, data) -> false;
+            }
+            AssFontSession session = managed.fontSession;
+            return (name, data) -> {
+                if (!isActive()) {
+                    return false;
+                }
+                session.addInlineFontIfCurrent(generation, name, data);
+                return isActive();
+            };
+        }
+
+        public InlineFontStreamStripper newInlineFontStripper(
+                long maxStrippedScriptBytes,
+                OutputStream strippedSink,
+                FontReceiver cacheObserver
+        ) {
+            if (!isActive()) {
+                return null;
+            }
+            AssFontSession session = managed.fontSession;
+            boolean[] allFontsObserved = new boolean[] { true };
+            AssInlineFontExtractor.StreamingExtractor extractor =
+                    new AssInlineFontExtractor.StreamingExtractor(
+                            (name, data) -> {
+                                boolean accepted = session.addInlineFontIfCurrent(generation, name, data);
+                                // Persistent cache completeness is independent of live-session
+                                // deduplication/budgets so fonts already loaded via MKV or prior
+                                // retries are still persisted alongside the stripped script.
+                                if (cacheObserver != null) {
+                                    if (!isActive() || !cacheObserver.addFont(name, data)) {
+                                        allFontsObserved[0] = false;
+                                    }
+                                }
+                                return accepted;
+                            },
+                            session.maxSingleFontBytes(),
+                            maxStrippedScriptBytes,
+                            strippedSink
+                    );
+            return new InlineFontStreamStripper() {
+                @Override
+                public void feed(byte[] chunk, int offset, int length) throws IOException {
+                    extractor.feed(chunk, offset, length);
+                }
+
+                @Override
+                public byte[] finish() throws IOException {
+                    return extractor.finish();
+                }
+
+                @Override
+                public StripResult finishToSink() throws IOException {
+                    long written = extractor.finishToSink();
+                    boolean complete = extractor.droppedFontCount() == 0 && allFontsObserved[0];
+                    return new StripResult(
+                            written,
+                            extractor.decodedFontCount(),
+                            extractor.decodedFontBytes(),
+                            extractor.foundFontsSection(),
+                            complete
+                    );
+                }
+            };
+        }
+    }
+
+    /** Captures a {@link SidecarLoadScope} bound to the current handler and media generation. */
+    public SidecarLoadScope beginSidecarLoad() {
+        ManagedHandler current = currentHandler();
+        if (!renderingSupported || current == null || current.isRetired()) {
+            return new SidecarLoadScope(null, -1L);
+        }
+        return new SidecarLoadScope(current, current.fontSession.currentMediaGeneration());
+    }
+
+    /**
+     * Creates a streaming inline-{@code [Fonts]} stripper bound to the current
+     * player/media generation, or {@code null} when libass is unavailable.
+     * Lets 100+ MiB external ASS files with embedded fonts load without
+     * buffering the full encoded file in JVM heap.
+     */
+    public InlineFontStreamStripper newInlineFontStripper(long maxStrippedScriptBytes) {
+        return newInlineFontStripper(maxStrippedScriptBytes, null, null);
+    }
+
+    /**
+     * Variant of {@link #newInlineFontStripper(long)} that also forwards each
+     * decoded inline font to {@code cacheObserver} (for local disk caching).
+     */
+    public InlineFontStreamStripper newInlineFontStripper(
+            long maxStrippedScriptBytes,
+            FontReceiver cacheObserver
+    ) {
+        return newInlineFontStripper(maxStrippedScriptBytes, null, cacheObserver);
+    }
+
+    /**
+     * Variant that streams stripped ASS lines directly into {@code strippedSink}
+     * (using a fixed 64 KiB staging buffer) so even 100+ MiB non-{@code [Fonts]}
+     * scripts never allocate large contiguous arrays on the ART heap.
+     */
+    public InlineFontStreamStripper newInlineFontStripper(
+            long maxStrippedScriptBytes,
+            OutputStream strippedSink,
+            FontReceiver cacheObserver
+    ) {
+        return beginSidecarLoad().newInlineFontStripper(
+                maxStrippedScriptBytes,
+                strippedSink,
+                cacheObserver
+        );
+    }
+
+    /**
+     * Returns a {@link FontReceiver} that feeds cached inline ASS fonts
+     * directly into the current session's inline font budget (bypassing
+     * {@code AssHandler.pendingFonts}).
+     */
+    public FontReceiver inlineFontReceiver() {
+        return beginSidecarLoad().inlineFontReceiver();
     }
 
     /**
@@ -370,12 +632,22 @@ public final class LibassBridge {
                 }
                 try {
                     SubtitleParser parser = current.assFactory.create(format);
-                    if (!MimeTypes.TEXT_SSA.equals(format.sampleMimeType)
-                            || MimeTypes.VIDEO_MATROSKA.equals(format.containerMimeType)) {
+                    if (!MimeTypes.TEXT_SSA.equals(format.sampleMimeType)) {
                         return parser;
                     }
                     long generation = current.fontSession.currentMediaGeneration();
-                    return new SidecarNotifyingSubtitleParser(
+                    boolean embeddedInMatroska =
+                            MimeTypes.VIDEO_MATROSKA.equals(format.containerMimeType);
+                    if (embeddedInMatroska) {
+                        for (byte[] initData : format.initializationData) {
+                            if (AssInlineFontExtractor.containsFontsSection(initData, 0, initData.length)) {
+                                current.fontSession.noteExternalNativeFontsLoaded(generation);
+                                break;
+                            }
+                        }
+                        return parser;
+                    }
+                    return new InlineFontExtractingSubtitleParser(
                             parser,
                             current,
                             generation,
@@ -1306,6 +1578,7 @@ public final class LibassBridge {
         private final Object nativeHandlesLock = new Object();
         private final java.util.List<AssTrack> trackedTracks = new java.util.ArrayList<>();
         private final java.util.List<AssRender> trackedRenders = new java.util.ArrayList<>();
+        private volatile boolean nativeAssTouchedDirectly = false;
 
         private static java.lang.reflect.Field resolveAvailableTracksField() {
             try {
@@ -1365,9 +1638,18 @@ public final class LibassBridge {
                 }
 
                 @Override
+                public void addFontDirectly(String name, byte[] data) {
+                    synchronized (nativeHandlesLock) {
+                        nativeAssTouchedDirectly = true;
+                        handler.getAss().addFont(name, data);
+                    }
+                }
+
+                @Override
                 public boolean isNativeAssInitialized() {
                     synchronized (nativeHandlesLock) {
-                        return !trackedTracks.isEmpty()
+                        return nativeAssTouchedDirectly
+                                || !trackedTracks.isEmpty()
                                 || !trackedRenders.isEmpty()
                                 || handler.hasTracks()
                                 || handler.getRender() != null;
@@ -1383,6 +1665,7 @@ public final class LibassBridge {
                     synchronized (nativeHandlesLock) {
                         releaseAllTrackedHandlesLocked();
                         handler.getAss().clearFont();
+                        nativeAssTouchedDirectly = false;
                     }
                 }
 
@@ -1391,9 +1674,10 @@ public final class LibassBridge {
                     synchronized (nativeHandlesLock) {
                         releaseAllTrackedHandlesLocked();
                         handler.release();
+                        nativeAssTouchedDirectly = false;
                     }
                 }
-            });
+            }, renderConfig);
         }
 
         void recordActiveNativeHandles() {
@@ -1474,17 +1758,18 @@ public final class LibassBridge {
     }
 
     /**
-     * Wraps a sidecar ASS/SSA {@link SubtitleParser} to serialize native track
-     * parsing under {@link ManagedHandler#nativeHandlesLock} and notify the
-     * active overlay once the script has been parsed.
+     * Wraps a sidecar ASS/SSA {@link SubtitleParser} so inline {@code [Fonts]}
+     * payloads are decoded once into {@link AssFontSession} (deduplicated,
+     * budget-checked, and cleared on playlist replacement) and stripped before
+     * libass parses the script.
      */
-    private static final class SidecarNotifyingSubtitleParser implements SubtitleParser {
+    private static final class InlineFontExtractingSubtitleParser implements SubtitleParser {
         private final SubtitleParser delegate;
         private final ManagedHandler managed;
         private final long mediaGeneration;
         private final Runnable onScriptParsed;
 
-        private SidecarNotifyingSubtitleParser(
+        private InlineFontExtractingSubtitleParser(
                 SubtitleParser delegate,
                 ManagedHandler managed,
                 long mediaGeneration,
@@ -1509,16 +1794,35 @@ public final class LibassBridge {
                 OutputOptions outputOptions,
                 androidx.media3.common.util.Consumer<CuesWithTiming> output
         ) {
+            AssFontSession fontSession = managed.fontSession;
+            AssInlineFontExtractor.Result extracted = AssInlineFontExtractor.extract(
+                    data,
+                    offset,
+                    length,
+                    (name, fontBytes) -> fontSession.addInlineFontIfCurrent(
+                            mediaGeneration,
+                            name,
+                            fontBytes
+                    ),
+                    fontSession.maxSingleFontBytes()
+            );
             synchronized (managed.nativeHandlesLock) {
-                if (managed.isRetired()
-                        || managed.fontSession.currentMediaGeneration() != mediaGeneration) {
+                if (managed.isRetired() || !fontSession.isCurrentGeneration(mediaGeneration)) {
                     return;
                 }
-                delegate.parse(data, offset, length, outputOptions, output);
+                if (extracted.foundFontsSection && extracted.strippedScript != null) {
+                    delegate.parse(
+                            extracted.strippedScript,
+                            0,
+                            extracted.strippedScript.length,
+                            outputOptions,
+                            output
+                    );
+                } else {
+                    delegate.parse(data, offset, length, outputOptions, output);
+                }
             }
-            if (onScriptParsed != null
-                    && !managed.isRetired()
-                    && managed.fontSession.currentMediaGeneration() == mediaGeneration) {
+            if (onScriptParsed != null && fontSession.isCurrentGeneration(mediaGeneration)) {
                 onScriptParsed.run();
             }
         }

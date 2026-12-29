@@ -655,6 +655,9 @@ class PlaybackCapabilityDetector(
                         // render here without a burn-in transcode.
                         embeddedBitmap = true,
                         sidecarBitmap = true,
+                        // Sidecar ASS over HLS receives both server font
+                        // bundles and inline [Fonts] sections via libass.
+                        fontAttachments = libassRendering,
                     ),
                     features = buildList {
                         addAll(listOf("hls", "track_switching", "buffer_reporting"))

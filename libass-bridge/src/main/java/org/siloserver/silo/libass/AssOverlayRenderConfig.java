@@ -58,7 +58,11 @@ public final class AssOverlayRenderConfig {
             /* cacheSizeMb= */ 32,
             /* maxRenderPixels= */ MAX_PIXELS_720P,
             /* prerenderLookaheadUs= */ 350_000L,
-            /* maxQueueBytes= */ 8L * 1024L * 1024L
+            /* maxQueueBytes= */ 8L * 1024L * 1024L,
+            /* maxSingleFontBytes= */ 16 * 1024 * 1024,
+            /* maxOverallFontBytes= */ 64L * 1024L * 1024L,
+            /* maxInlineFontBytes= */ 64L * 1024L * 1024L,
+            /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
     );
 
     private static final AssOverlayRenderConfig MID_CONFIG = new AssOverlayRenderConfig(
@@ -67,7 +71,24 @@ public final class AssOverlayRenderConfig {
             /* cacheSizeMb= */ 64,
             /* maxRenderPixels= */ MAX_PIXELS_1080P,
             /* prerenderLookaheadUs= */ 450_000L,
-            /* maxQueueBytes= */ 16L * 1024L * 1024L
+            /* maxQueueBytes= */ 16L * 1024L * 1024L,
+            /* maxSingleFontBytes= */ 24 * 1024 * 1024,
+            /* maxOverallFontBytes= */ 160L * 1024L * 1024L,
+            /* maxInlineFontBytes= */ 144L * 1024L * 1024L,
+            /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
+    );
+
+    private static final AssOverlayRenderConfig HIGH_STANDARD_HEAP_CONFIG = new AssOverlayRenderConfig(
+            Tier.HIGH,
+            /* glyphCacheLimit= */ 10_000,
+            /* cacheSizeMb= */ 128,
+            /* maxRenderPixels= */ MAX_PIXELS_1080P,
+            /* prerenderLookaheadUs= */ 500_000L,
+            /* maxQueueBytes= */ 24L * 1024L * 1024L,
+            /* maxSingleFontBytes= */ 32 * 1024 * 1024,
+            /* maxOverallFontBytes= */ 256L * 1024L * 1024L,
+            /* maxInlineFontBytes= */ 256L * 1024L * 1024L,
+            /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
     );
 
     private static final AssOverlayRenderConfig HIGH_CONFIG = new AssOverlayRenderConfig(
@@ -76,7 +97,11 @@ public final class AssOverlayRenderConfig {
             /* cacheSizeMb= */ 128,
             /* maxRenderPixels= */ MAX_PIXELS_1080P,
             /* prerenderLookaheadUs= */ 500_000L,
-            /* maxQueueBytes= */ 24L * 1024L * 1024L
+            /* maxQueueBytes= */ 24L * 1024L * 1024L,
+            /* maxSingleFontBytes= */ 48 * 1024 * 1024,
+            /* maxOverallFontBytes= */ 256L * 1024L * 1024L,
+            /* maxInlineFontBytes= */ 256L * 1024L * 1024L,
+            /* maxAssSidecarBytes= */ 512L * 1024L * 1024L
     );
 
     private final Tier tier;
@@ -85,6 +110,10 @@ public final class AssOverlayRenderConfig {
     private final int maxRenderPixels;
     private final long prerenderLookaheadUs;
     private final long maxQueueBytes;
+    private final int maxSingleFontBytes;
+    private final long maxOverallFontBytes;
+    private final long maxInlineFontBytes;
+    private final long maxAssSidecarBytes;
 
     public AssOverlayRenderConfig(
             Tier tier,
@@ -94,12 +123,42 @@ public final class AssOverlayRenderConfig {
             long prerenderLookaheadUs,
             long maxQueueBytes
     ) {
+        this(
+                tier,
+                glyphCacheLimit,
+                cacheSizeMb,
+                maxRenderPixels,
+                prerenderLookaheadUs,
+                maxQueueBytes,
+                32 * 1024 * 1024,
+                128L * 1024L * 1024L,
+                96L * 1024L * 1024L,
+                256L * 1024L * 1024L
+        );
+    }
+
+    public AssOverlayRenderConfig(
+            Tier tier,
+            int glyphCacheLimit,
+            int cacheSizeMb,
+            int maxRenderPixels,
+            long prerenderLookaheadUs,
+            long maxQueueBytes,
+            int maxSingleFontBytes,
+            long maxOverallFontBytes,
+            long maxInlineFontBytes,
+            long maxAssSidecarBytes
+    ) {
         this.tier = tier;
         this.glyphCacheLimit = Math.max(1_000, glyphCacheLimit);
         this.cacheSizeMb = Math.max(16, cacheSizeMb);
         this.maxRenderPixels = Math.max(0, maxRenderPixels);
         this.prerenderLookaheadUs = Math.max(0L, prerenderLookaheadUs);
         this.maxQueueBytes = Math.max(4L * 1024L * 1024L, maxQueueBytes);
+        this.maxSingleFontBytes = Math.max(4 * 1024 * 1024, maxSingleFontBytes);
+        this.maxOverallFontBytes = Math.max(16L * 1024L * 1024L, maxOverallFontBytes);
+        this.maxInlineFontBytes = Math.max(16L * 1024L * 1024L, Math.min(this.maxOverallFontBytes, maxInlineFontBytes));
+        this.maxAssSidecarBytes = Math.max(32L * 1024L * 1024L, maxAssSidecarBytes);
     }
 
     /** Conservative default for callers without device memory metadata. */
@@ -122,12 +181,19 @@ public final class AssOverlayRenderConfig {
                 || (heapLimitMb > 0 && heapLimitMb <= LOW_RAM_HEAP_MB_CEILING)) {
             return LOW_RAM_CONFIG;
         }
-        // Native libass bitmap caches live in native C++ memory rather than the
-        // Java ART heap. Modern 6-16 GiB Android phones still report a standard
-        // 256 MiB ART heap class without largeHeap, so prefer total physical
-        // RAM when known to distinguish MID vs HIGH.
+        // Native libass bitmap caches and font payloads live in native C++ memory
+        // rather than the Java ART heap. Modern 6-16 GiB Android phones still
+        // report a standard 256 MiB ART heap class without largeHeap, so prefer
+        // total physical RAM when known to distinguish MID vs HIGH, while
+        // keeping single-font Java decode arrays capped at 32 MiB on standard
+        // <= 384 MiB ART heaps.
         if (totalRamBytes > 0L) {
-            return totalRamBytes < MID_RAM_TOTAL_BYTES_CEILING ? MID_CONFIG : HIGH_CONFIG;
+            if (totalRamBytes < MID_RAM_TOTAL_BYTES_CEILING) {
+                return MID_CONFIG;
+            }
+            return (heapLimitMb > 0 && heapLimitMb <= MID_RAM_HEAP_MB_CEILING)
+                    ? HIGH_STANDARD_HEAP_CONFIG
+                    : HIGH_CONFIG;
         }
         if (heapLimitMb <= 0 || heapLimitMb <= MID_RAM_HEAP_MB_CEILING) {
             return MID_CONFIG;
@@ -157,6 +223,22 @@ public final class AssOverlayRenderConfig {
 
     public long maxQueueBytes() {
         return maxQueueBytes;
+    }
+
+    public int maxSingleFontBytes() {
+        return maxSingleFontBytes;
+    }
+
+    public long maxOverallFontBytes() {
+        return maxOverallFontBytes;
+    }
+
+    public long maxInlineFontBytes() {
+        return maxInlineFontBytes;
+    }
+
+    public long maxAssSidecarBytes() {
+        return maxAssSidecarBytes;
     }
 
     /**

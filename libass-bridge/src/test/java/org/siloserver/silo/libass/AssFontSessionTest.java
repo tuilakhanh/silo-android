@@ -81,4 +81,94 @@ public final class AssFontSessionTest {
         session.onPlaylistReplaced();
         assertEquals(0, sink.clearNativeFontCalls);
     }
+
+    @Test
+    public void inlineFontsUseDedicatedBudgetDeduplicateAndTriggerClearOnPlaylistReplace() {
+        RecordingSink sink = new RecordingSink();
+        sink.nativeAssInitialized = true;
+        AssFontSession session = new AssFontSession(sink, /* maxSingleFontBytes= */ 16, /* maxTotalFontBytes= */ 8);
+        long gen = session.currentMediaGeneration();
+
+        // Exhaust container budget completely.
+        assertTrue(session.addFontIfCurrent(gen, "mkv.ttf", new byte[] {1, 2, 3, 4, 5, 6, 7, 8}));
+        assertFalse(session.addFontIfCurrent(gen, "mkv2.ttf", new byte[] {9}));
+
+        // Inline [Fonts] still fits under its separate budget and deduplicates retries.
+        byte[] inlineData = new byte[] {10, 20, 30, 40};
+        assertTrue(session.addInlineFontIfCurrent(gen, "inline.ttf", inlineData));
+        assertFalse(session.addInlineFontIfCurrent(gen, "inline.ttf", inlineData));
+
+        // Playlist replacement clears native fonts even if only inline fonts were loaded.
+        session.onPlaylistReplaced();
+        assertEquals(1, sink.clearNativeFontCalls);
+
+        long gen2 = session.currentMediaGeneration();
+        session.noteExternalNativeFontsLoaded(gen2);
+        session.onPlaylistReplaced();
+        assertEquals(2, sink.clearNativeFontCalls);
+    }
+
+    @Test
+    public void overallTierBudgetCapsCombinedContainerBundleAndInlineFonts() {
+        RecordingSink sink = new RecordingSink();
+        AssFontSession session = new AssFontSession(
+                sink,
+                /* maxSingleFontBytes= */ 16,
+                /* maxTotalFontBytes= */ 16,
+                /* maxInlineFontBytes= */ 16,
+                /* maxOverallFontBytes= */ 12
+        );
+        long gen = session.currentMediaGeneration();
+
+        assertTrue(session.addFontIfCurrent(gen, "a.ttf", new byte[6]));
+        assertEquals(6L, session.remainingFontBudgetBytes());
+        assertTrue(session.addInlineFontIfCurrent(gen, "b.ttf", new byte[4]));
+        assertEquals(2L, session.remainingFontBudgetBytes());
+        // 3 bytes exceeds remaining overall budget (2 bytes) across all categories.
+        assertFalse(session.addBundleFontIfCurrent(gen, "c.ttf", new byte[3]));
+        assertFalse(session.addInlineFontIfCurrent(gen, "d.ttf", new byte[3]));
+        assertTrue(session.addBundleFontIfCurrent(gen, "e.ttf", new byte[2]));
+        assertEquals(0L, session.remainingFontBudgetBytes());
+    }
+
+    @Test
+    public void inlineAndBundleFontsUseDirectNativeSinkWhileContainerFontsStayLazy() {
+        int[] lazyCalls = new int[1];
+        int[] directCalls = new int[1];
+        AssFontSession.NativeSink sink = new AssFontSession.NativeSink() {
+            @Override
+            public void addFont(String name, byte[] data) {
+                lazyCalls[0]++;
+            }
+
+            @Override
+            public void addFontDirectly(String name, byte[] data) {
+                directCalls[0]++;
+            }
+
+            @Override
+            public boolean isNativeAssInitialized() {
+                return directCalls[0] > 0;
+            }
+
+            @Override
+            public void clearNativeFonts() {
+            }
+
+            @Override
+            public void release() {
+            }
+        };
+        AssFontSession session = new AssFontSession(sink);
+        long gen = session.currentMediaGeneration();
+
+        assertTrue(session.addFontIfCurrent(gen, "mkv.ttf", new byte[] {1, 2}));
+        assertEquals(1, lazyCalls[0]);
+        assertEquals(0, directCalls[0]);
+
+        assertTrue(session.addInlineFontIfCurrent(gen, "inline.ttf", new byte[] {3, 4}));
+        assertTrue(session.addBundleFontIfCurrent(gen, "bundle.ttf", new byte[] {5, 6}));
+        assertEquals(1, lazyCalls[0]);
+        assertEquals(2, directCalls[0]);
+    }
 }
