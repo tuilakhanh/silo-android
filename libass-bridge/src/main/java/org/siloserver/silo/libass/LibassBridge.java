@@ -97,9 +97,9 @@ public final class LibassBridge {
      */
     private volatile boolean tunnelingActive;
     private volatile LongSupplier subtitleOffsetSupplier = () -> 0L;
-    private WeakReference<SubtitleView> hostRef = new WeakReference<>(null);
-    private WeakReference<AssSubtitleView> legacyOverlayRef = new WeakReference<>(null);
-    private WeakReference<FrameSyncedAssOverlayView> frameOverlayRef = new WeakReference<>(null);
+    private volatile WeakReference<SubtitleView> hostRef = new WeakReference<>(null);
+    private volatile WeakReference<AssSubtitleView> legacyOverlayRef = new WeakReference<>(null);
+    private volatile WeakReference<FrameSyncedAssOverlayView> frameOverlayRef = new WeakReference<>(null);
     private ExoPlayer initializedPlayer;
     private Player.Listener activeMediaLifecycleListener;
     private Player.Listener activePostAssLifecycleListener;
@@ -259,7 +259,8 @@ public final class LibassBridge {
      * the next rendered frame without repreparing the MediaItem.
      */
     public boolean isRenderingSelectedTrack() {
-        return selectedAssFormat != null && !isUnsupportedEmbeddedAss(selectedAssFormat);
+        Format format = selectedAssFormat;
+        return format != null && !isUnsupportedEmbeddedAss(format);
     }
 
     /** Embedded MKV ASS that Media3 draws as plain text; see {@link #buildParserFactory()}. */
@@ -765,15 +766,23 @@ public final class LibassBridge {
         };
         // Registered AFTER AssHandler.init(player) so AssHandler has already
         // cleared its render/track/availableTracks fields before we release
-        // every tracked native AssRender and AssTrack and call ass_clear_fonts().
+        // detached native AssRender and AssTrack handles or call ass_clear_fonts().
         Player.Listener postAssLifecycleListener = new Player.Listener() {
             @Override
             public void onMediaItemTransition(MediaItem mediaItem, int reason) {
-                current.fontSession.onPlaylistReplaced();
-                // Even when no custom fonts were loaded in the previous item,
-                // release any tracked AssRender/AssTrack handles left unfreed
-                // by AssHandler.onMediaItemTransition() so they never pin memory.
-                current.releaseAllTrackedHandles();
+                if (mediaItem == null
+                        || reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                    current.fontSession.onPlaylistReplaced();
+                    // Even when no custom fonts were loaded in the previous item,
+                    // release any tracked AssRender/AssTrack handles left unfreed
+                    // by AssHandler.onMediaItemTransition() so they never pin memory.
+                    current.releaseAllTrackedHandles();
+                } else {
+                    // Multi-item playlist transition (e.g. AUTO/SEEK): release only
+                    // handles detached by AssHandler without clearing pre-buffered
+                    // fonts belonging to the incoming item.
+                    current.releaseDetachedHandles();
+                }
             }
 
             @Override
@@ -983,6 +992,7 @@ public final class LibassBridge {
             overlay = new FrameSyncedAssOverlayView(
                     host.getContext(),
                     current.handler,
+                    current.nativeHandlesLock,
                     renderConfig,
                     () -> subtitleOffsetSupplier.getAsLong(),
                     this::handleFatalFrameOverlayGlFailure
@@ -1485,6 +1495,9 @@ public final class LibassBridge {
     }
 
     private static final class ManagedHandler {
+        private static final java.lang.reflect.Field AVAILABLE_TRACKS_FIELD =
+                resolveAvailableTracksField();
+
         final AssHandler handler;
         final SubtitleParser.Factory assFactory;
         final AssFontSession fontSession;
@@ -1492,6 +1505,16 @@ public final class LibassBridge {
         private final java.util.List<AssTrack> trackedTracks = new java.util.ArrayList<>();
         private final java.util.List<AssRender> trackedRenders = new java.util.ArrayList<>();
         private volatile boolean nativeAssTouchedDirectly = false;
+
+        private static java.lang.reflect.Field resolveAvailableTracksField() {
+            try {
+                java.lang.reflect.Field field = AssHandler.class.getDeclaredField("availableTracks");
+                field.setAccessible(true);
+                return field;
+            } catch (ReflectiveOperationException | SecurityException ignored) {
+                return null;
+            }
+        }
 
         private ManagedHandler(AssRenderType renderType, AssOverlayRenderConfig renderConfig) {
             AssHandlerConfig config = new AssHandlerConfig(
@@ -1516,11 +1539,12 @@ public final class LibassBridge {
                 public SubtitleParser create(Format format) {
                     if (MimeTypes.TEXT_SSA.equals(format.sampleMimeType)) {
                         boolean isMatroska = MimeTypes.VIDEO_MATROSKA.equals(format.containerMimeType);
-                        AssTrack created = handler.createTrack(format);
+                        AssTrack created;
                         synchronized (nativeHandlesLock) {
+                            created = handler.createTrack(format);
                             trackedTracks.add(created);
+                            recordActiveNativeHandlesLocked();
                         }
-                        recordActiveNativeHandles();
                         if (isMatroska) {
                             return handler.getRenderType() != AssRenderType.CUES
                                     ? new AssNoOpSubtitleParser()
@@ -1534,13 +1558,17 @@ public final class LibassBridge {
             this.fontSession = new AssFontSession(new AssFontSession.NativeSink() {
                 @Override
                 public void addFont(String name, byte[] data) {
-                    handler.addFont(name, data);
+                    synchronized (nativeHandlesLock) {
+                        handler.addFont(name, data);
+                    }
                 }
 
                 @Override
                 public void addFontDirectly(String name, byte[] data) {
-                    nativeAssTouchedDirectly = true;
-                    handler.getAss().addFont(name, data);
+                    synchronized (nativeHandlesLock) {
+                        nativeAssTouchedDirectly = true;
+                        handler.getAss().addFont(name, data);
+                    }
                 }
 
                 @Override
@@ -1556,59 +1584,120 @@ public final class LibassBridge {
 
                 @Override
                 public void clearNativeFonts() {
-                    // libass's ass_clear_fonts() requires ALL associated
-                    // ASS_Renderer and ASS_Track objects to be freed first so
-                    // no FreeType FT_Face retains pointers into freed fontdata.
-                    // AssHandler.onMediaItemTransition() nulls its fields
-                    // without calling release(), so we track and explicitly
-                    // release every AssRender and AssTrack created for this
-                    // handler before invoking ass_clear_fonts().
-                    releaseAllTrackedHandles();
-                    handler.getAss().clearFont();
-                    nativeAssTouchedDirectly = false;
+                    // Serialize track creation, render access, handle release,
+                    // and ass_clear_fonts() under one lock so no loader or
+                    // prerender thread can hold a live ASS_Renderer/ASS_Track
+                    // while libass frees fontdata.
+                    synchronized (nativeHandlesLock) {
+                        releaseAllTrackedHandlesLocked();
+                        handler.getAss().clearFont();
+                        nativeAssTouchedDirectly = false;
+                    }
                 }
 
                 @Override
                 public void release() {
-                    releaseAllTrackedHandles();
-                    handler.release();
-                    nativeAssTouchedDirectly = false;
+                    synchronized (nativeHandlesLock) {
+                        releaseAllTrackedHandlesLocked();
+                        handler.release();
+                        nativeAssTouchedDirectly = false;
+                    }
                 }
             }, renderConfig);
         }
 
         void recordActiveNativeHandles() {
+            synchronized (nativeHandlesLock) {
+                recordActiveNativeHandlesLocked();
+            }
+        }
+
+        private java.util.Set<AssTrack> snapshotAvailableTracksLocked() {
+            java.util.Set<AssTrack> active = java.util.Collections.newSetFromMap(
+                    new java.util.IdentityHashMap<>()
+            );
+            if (AVAILABLE_TRACKS_FIELD == null) {
+                return active;
+            }
+            try {
+                synchronized (handler) {
+                    Object raw = AVAILABLE_TRACKS_FIELD.get(handler);
+                    if (raw instanceof java.util.Map<?, ?>) {
+                        for (Object value : ((java.util.Map<?, ?>) raw).values()) {
+                            if (value instanceof AssTrack) {
+                                active.add((AssTrack) value);
+                            }
+                        }
+                    }
+                }
+            } catch (IllegalAccessException | RuntimeException ignored) {
+                // Best-effort snapshot of unselected MKV tracks.
+            }
+            return active;
+        }
+
+        private void recordActiveNativeHandlesLocked() {
             AssRender render = handler.getRender();
             AssTrack track = handler.getTrack();
-            if (render == null && track == null) return;
-            synchronized (nativeHandlesLock) {
-                if (render != null && !trackedRenders.contains(render)) {
-                    trackedRenders.add(render);
-                }
-                if (track != null && !trackedTracks.contains(track)) {
-                    trackedTracks.add(track);
+            if (render != null && !trackedRenders.contains(render)) {
+                trackedRenders.add(render);
+            }
+            if (track != null && !trackedTracks.contains(track)) {
+                trackedTracks.add(track);
+            }
+            for (AssTrack available : snapshotAvailableTracksLocked()) {
+                if (!trackedTracks.contains(available)) {
+                    trackedTracks.add(available);
                 }
             }
         }
 
         private void releaseAllTrackedHandles() {
-            recordActiveNativeHandles();
-            java.util.List<AssRender> rendersToRelease;
-            java.util.List<AssTrack> tracksToRelease;
             synchronized (nativeHandlesLock) {
-                rendersToRelease = new java.util.ArrayList<>(trackedRenders);
-                tracksToRelease = new java.util.ArrayList<>(trackedTracks);
-                trackedRenders.clear();
-                trackedTracks.clear();
+                releaseAllTrackedHandlesLocked();
             }
-            for (AssRender render : rendersToRelease) {
+        }
+
+        private void releaseAllTrackedHandlesLocked() {
+            recordActiveNativeHandlesLocked();
+            for (AssRender render : trackedRenders) {
                 if (!render.getReleased()) {
                     render.release();
                 }
             }
-            for (AssTrack track : tracksToRelease) {
+            for (AssTrack track : trackedTracks) {
                 if (!track.getReleased()) {
                     track.release();
+                }
+            }
+            trackedRenders.clear();
+            trackedTracks.clear();
+        }
+
+        private void releaseDetachedHandles() {
+            synchronized (nativeHandlesLock) {
+                AssRender activeRender = handler.getRender();
+                AssTrack activeTrack = handler.getTrack();
+                java.util.Set<AssTrack> availableTracks = snapshotAvailableTracksLocked();
+                java.util.Iterator<AssRender> renderIt = trackedRenders.iterator();
+                while (renderIt.hasNext()) {
+                    AssRender render = renderIt.next();
+                    if (render != activeRender) {
+                        if (!render.getReleased()) {
+                            render.release();
+                        }
+                        renderIt.remove();
+                    }
+                }
+                java.util.Iterator<AssTrack> trackIt = trackedTracks.iterator();
+                while (trackIt.hasNext()) {
+                    AssTrack track = trackIt.next();
+                    if (track != activeTrack && !availableTracks.contains(track)) {
+                        if (!track.getReleased()) {
+                            track.release();
+                        }
+                        trackIt.remove();
+                    }
                 }
             }
         }
@@ -1698,6 +1787,7 @@ public final class LibassBridge {
         private final java.util.function.BooleanSupplier suppressedByFrameOverlay;
         private final java.util.function.BooleanSupplier tunnelingActive;
         private final java.util.function.LongConsumer tunneledClockSink;
+        private long rendererOffsetUs = MEDIA3_RENDERER_POSITION_OFFSET_US;
 
         private SiloLibassRenderer(
                 ManagedHandler managed,
@@ -1719,11 +1809,17 @@ public final class LibassBridge {
         }
 
         @Override
+        protected void onRendererOffsetChanged(long offsetUs) {
+            rendererOffsetUs = offsetUs;
+        }
+
+        @Override
         public void render(long positionUs, long elapsedRealtimeUs) {
             if (managed == null || managed.isRetired()) return;
+            long mediaPositionUs = positionUs - rendererOffsetUs;
             if (suppressedByFrameOverlay.getAsBoolean()) {
                 if (tunnelingActive.getAsBoolean()) {
-                    tunneledClockSink.accept(positionUs - MEDIA3_RENDERER_POSITION_OFFSET_US);
+                    tunneledClockSink.accept(mediaPositionUs);
                 }
                 return;
             }
@@ -1731,9 +1827,7 @@ public final class LibassBridge {
             // earlier media time. Ordinary Media3 cues receive the same offset
             // by shifting their start timestamps in OffsetSubtitleParserFactory.
             try {
-                managed.handler.setVideoTime(
-                        adjustedPositionUs(positionUs, subtitleOffsetUs.getAsLong())
-                );
+                managed.handler.setVideoTime(mediaPositionUs - subtitleOffsetUs.getAsLong());
             } catch (RuntimeException error) {
                 // AssHandler initializes its internal render handler
                 // asynchronously when the subtitle surface attaches; Media3's

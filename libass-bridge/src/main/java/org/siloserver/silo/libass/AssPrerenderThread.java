@@ -117,6 +117,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
     }
 
     private final AssHandler assHandler;
+    private final Object nativeHandlesLock;
     private final AssOverlayRenderConfig renderConfig;
     private final LongSupplier subtitleOffsetUs;
     private final LongSupplier bufferedPositionUs;
@@ -164,6 +165,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
 
     AssPrerenderThread(
             AssHandler assHandler,
+            Object nativeHandlesLock,
             AssOverlayRenderConfig renderConfig,
             LongSupplier subtitleOffsetUs,
             LongSupplier bufferedPositionUs,
@@ -175,6 +177,7 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             OverlayFrameStats stats
     ) {
         this.assHandler = assHandler;
+        this.nativeHandlesLock = nativeHandlesLock;
         this.renderConfig = renderConfig;
         this.subtitleOffsetUs = subtitleOffsetUs;
         this.bufferedPositionUs = bufferedPositionUs;
@@ -703,18 +706,6 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             int targetSurfaceHeight,
             boolean forceFresh
     ) {
-        AssRender render = assHandler.getRender();
-        AssTrack track = assHandler.getTrack();
-        if (render == null || render.getReleased() || track == null) {
-            lastTrackIdentity = null;
-            replaceLastWorkerFrame(SubtitleFrame.EMPTY);
-            return SubtitleFrame.EMPTY;
-        }
-        if (track != lastTrackIdentity) {
-            lastTrackIdentity = track;
-            replaceLastWorkerFrame(SubtitleFrame.EMPTY);
-            forceNextRenderFresh = true;
-        }
         if (assTimeMs < 0L || targetSurfaceWidth <= 0 || targetSurfaceHeight <= 0) {
             replaceLastWorkerFrame(SubtitleFrame.EMPTY);
             return SubtitleFrame.EMPTY;
@@ -729,25 +720,42 @@ final class AssPrerenderThread implements AssGlDisplayThread.FrameSource {
             return SubtitleFrame.EMPTY;
         }
 
-        // Always assert our desired render size: libass's ass_set_frame_size is a
-        // no-op when dimensions already match, and immediately restores our
-        // adaptive size if AssHandler.onSurfaceSizeChanged mutated it on the main thread.
-        if (forceFresh || forceNextRenderFresh) {
-            render.setFrameSize(Math.max(2, renderW - 2), renderH);
-            render.setFrameSize(renderW, renderH);
-            forceNextRenderFresh = false;
-        } else {
-            render.setFrameSize(renderW, renderH);
+        long startNs = System.nanoTime();
+        AssTexType texType = useNativeTextures ? AssTexType.TEXTURE : AssTexType.BITMAP_ALPHA;
+        AssFrame assFrame;
+        synchronized (nativeHandlesLock) {
+            AssRender lockedRender = assHandler.getRender();
+            AssTrack lockedTrack = assHandler.getTrack();
+            if (lockedRender == null
+                    || lockedRender.getReleased()
+                    || lockedTrack == null
+                    || lockedTrack.getReleased()) {
+                lastTrackIdentity = null;
+                replaceLastWorkerFrame(SubtitleFrame.EMPTY);
+                return SubtitleFrame.EMPTY;
+            }
+            if (lockedTrack != lastTrackIdentity) {
+                lastTrackIdentity = lockedTrack;
+                replaceLastWorkerFrame(SubtitleFrame.EMPTY);
+                forceNextRenderFresh = true;
+            }
+            // Always assert our desired render size: libass's ass_set_frame_size is a
+            // no-op when dimensions already match, and immediately restores our
+            // adaptive size if AssHandler.onSurfaceSizeChanged mutated it on the main thread.
+            if (forceFresh || forceNextRenderFresh) {
+                lockedRender.setFrameSize(Math.max(2, renderW - 2), renderH);
+                lockedRender.setFrameSize(renderW, renderH);
+                forceNextRenderFresh = false;
+            } else {
+                lockedRender.setFrameSize(renderW, renderH);
+            }
+            assFrame = lockedRender.renderFrame(assTimeMs, texType);
         }
         lastAppliedRenderW = renderW;
         lastAppliedRenderH = renderH;
         stats.renderWidth = renderW;
         stats.renderHeight = renderH;
         stats.level = levelController.level();
-
-        long startNs = System.nanoTime();
-        AssTexType texType = useNativeTextures ? AssTexType.TEXTURE : AssTexType.BITMAP_ALPHA;
-        AssFrame assFrame = render.renderFrame(assTimeMs, texType);
         if (useNativeTextures && assFrame != null && assFrame.getChanged() != 0) {
             // Ensure texture uploads on the shared context are complete before display thread binds them.
             GLES20.glFinish();

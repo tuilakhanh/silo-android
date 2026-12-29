@@ -40,6 +40,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     private static final long STREAM_CLOCK_OFFSET_THRESHOLD_US = 500_000L;
 
     private final AssHandler assHandler;
+    private final Object nativeHandlesLock;
     private final AssOverlayRenderConfig renderConfig;
     private final LongSupplier subtitleOffsetUs;
     private final Runnable onFatalGlFailure;
@@ -215,12 +216,14 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
     FrameSyncedAssOverlayView(
             Context context,
             AssHandler assHandler,
+            Object nativeHandlesLock,
             AssOverlayRenderConfig renderConfig,
             LongSupplier subtitleOffsetUs,
             Runnable onFatalGlFailure
     ) {
         super(context);
         this.assHandler = Objects.requireNonNull(assHandler, "assHandler");
+        this.nativeHandlesLock = Objects.requireNonNull(nativeHandlesLock, "nativeHandlesLock");
         this.renderConfig = Objects.requireNonNull(renderConfig, "renderConfig");
         this.subtitleOffsetUs = Objects.requireNonNull(subtitleOffsetUs, "subtitleOffsetUs");
         this.onFatalGlFailure = onFatalGlFailure;
@@ -471,6 +474,7 @@ final class FrameSyncedAssOverlayView extends SurfaceView implements SurfaceHold
         java.util.function.Function<java.util.function.Consumer<int[]>, AssGlDisplayThread.FrameSource>
                 frameSourceFactory = textureDeleter -> new AssPrerenderThread(
                         assHandler,
+                        nativeHandlesLock,
                         renderConfig,
                         subtitleOffsetUs,
                         bufferedPositionUs::get,
