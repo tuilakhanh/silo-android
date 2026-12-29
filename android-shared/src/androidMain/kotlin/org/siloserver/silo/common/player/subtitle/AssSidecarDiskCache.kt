@@ -84,10 +84,11 @@ internal class AssSidecarDiskCache(
         uri: Uri,
         responseHeaders: Map<String, List<String>>,
         declaredLength: Long,
+        stableIdentity: String? = null,
         fontReceiver: LibassBridge.FontReceiver,
     ): Hit? {
         runStartupMaintenanceIfNeeded()
-        val key = cacheKey(uri, responseHeaders, declaredLength) ?: return null
+        val key = cacheKey(uri, responseHeaders, declaredLength, stableIdentity) ?: return null
         val entryDir = File(cacheRoot, key)
         val manifest = File(entryDir, MANIFEST_FILE)
         val scriptFile = File(entryDir, SCRIPT_FILE)
@@ -169,12 +170,13 @@ internal class AssSidecarDiskCache(
         uri: Uri,
         responseHeaders: Map<String, List<String>>,
         declaredLength: Long,
+        stableIdentity: String? = null,
     ): Writer? {
         runStartupMaintenanceIfNeeded()
         if (declaredLength in 0L until minCacheableWireBytes) return null
         val initialCap = effectiveMaxCacheBytes()
         if (initialCap <= 0L) return null
-        val key = cacheKey(uri, responseHeaders, declaredLength) ?: return null
+        val key = cacheKey(uri, responseHeaders, declaredLength, stableIdentity) ?: return null
         if (!cacheRoot.exists() && !cacheRoot.mkdirs()) return null
         val stagingDir = File(cacheRoot, "$key.tmp-${System.nanoTime()}")
         if (!stagingDir.mkdirs()) return null
@@ -455,6 +457,19 @@ internal class AssSidecarDiskCache(
             file
         }
 
+    internal fun diagnoseSkipReason(
+        uri: Uri,
+        responseHeaders: Map<String, List<String>>,
+        declaredLength: Long,
+        stableIdentity: String? = null,
+    ): String {
+        if (declaredLength in 0L until minCacheableWireBytes) return "below_min_wire"
+        val cap = effectiveMaxCacheBytes()
+        if (cap <= 0L) return "low_storage"
+        if (cacheKey(uri, responseHeaders, declaredLength, stableIdentity) == null) return "no_validator"
+        return "writer_unavailable"
+    }
+
     internal companion object {
         private const val TAG = "SiloAssSidecar"
         private const val MANIFEST_FILE = "manifest.txt"
@@ -470,6 +485,7 @@ internal class AssSidecarDiskCache(
         private val CACHE_LOCK = Any()
         private val activeSpillFiles = HashSet<File>()
         private val VOLATILE_QUERY_PARAMS = setOf(
+            "st",
             "token",
             "access_token",
             "api_key",
@@ -494,14 +510,15 @@ internal class AssSidecarDiskCache(
             uri: Uri,
             responseHeaders: Map<String, List<String>>,
             declaredLength: Long,
+            stableIdentity: String? = null,
         ): String? {
             val etag = firstHeaderIgnoreCase(responseHeaders, "ETag")?.trim().orEmpty()
             val lastModified = firstHeaderIgnoreCase(responseHeaders, "Last-Modified")?.trim().orEmpty()
             if (etag.isEmpty() && lastModified.isEmpty()) {
                 return null
             }
-            val stableIdentity = normalizedUriIdentity(uri)
-            val rawKey = "$stableIdentity|$etag|$lastModified|$declaredLength"
+            val identity = stableIdentity?.takeIf(String::isNotBlank) ?: normalizedUriIdentity(uri)
+            val rawKey = "$identity|$etag|$lastModified|$declaredLength"
             val digest = MessageDigest.getInstance("SHA-256").digest(rawKey.toByteArray(Charsets.UTF_8))
             return buildString(digest.size * 2) {
                 for (b in digest) {

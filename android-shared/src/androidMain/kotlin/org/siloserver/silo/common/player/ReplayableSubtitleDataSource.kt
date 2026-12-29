@@ -47,6 +47,7 @@ internal class ReplayableSubtitleDataSourceFactory(
     private val inlineFontStripperFactory: ((OutputStream, LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)? = null,
     private val diskCache: AssSidecarDiskCache? = null,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)? = null,
+    private val stableCacheIdentity: String? = null,
 ) : DataSource.Factory {
     private val cache = ReplayableSubtitleCache()
 
@@ -57,6 +58,7 @@ internal class ReplayableSubtitleDataSourceFactory(
         inlineFontStripperFactory = inlineFontStripperFactory,
         diskCache = diskCache,
         cachedFontReceiverFactory = cachedFontReceiverFactory,
+        stableCacheIdentity = stableCacheIdentity,
     )
 }
 
@@ -99,6 +101,7 @@ private class ReplayableSubtitleDataSource(
     private val inlineFontStripperFactory: ((OutputStream, LibassBridge.FontReceiver?) -> LibassBridge.InlineFontStreamStripper?)?,
     private val diskCache: AssSidecarDiskCache?,
     private val cachedFontReceiverFactory: (() -> LibassBridge.FontReceiver)?,
+    private val stableCacheIdentity: String?,
 ) : DataSource {
     private var replay: ReplayableSubtitleEntry? = null
     private var replayDiskFile: RandomAccessFile? = null
@@ -155,6 +158,7 @@ private class ReplayableSubtitleDataSource(
                     responseHeaders = responseHeaders,
                     declaredLength = declaredLength,
                     fontReceiver = cachedFontReceiverFactory.invoke(),
+                    stableIdentity = stableCacheIdentity,
                 )
             } else {
                 null
@@ -291,7 +295,17 @@ private class ReplayableSubtitleDataSource(
             return ReplayPayload.InMemory(readPlainUpstreamBytes())
         }
 
-        var writer = diskCache?.beginWrite(resolvedUri, responseHeaders, declaredLength)
+        var writer = diskCache?.beginWrite(
+            uri = resolvedUri,
+            responseHeaders = responseHeaders,
+            declaredLength = declaredLength,
+            stableIdentity = stableCacheIdentity,
+        )
+        val initialCacheSkipReason = if (writer == null && diskCache != null) {
+            diskCache.diagnoseSkipReason(resolvedUri, responseHeaders, declaredLength, stableCacheIdentity)
+        } else {
+            null
+        }
         var spillingSink: SpillingScriptOutputStream? = null
         var scriptOut: OutputStream? = null
         val releaseSpill: (File) -> Unit = { file ->
@@ -359,32 +373,43 @@ private class ReplayableSubtitleDataSource(
             scriptOut = null
 
             val activeWriter = writer
+            var cacheOutcome = initialCacheSkipReason?.let { "spill:$it" } ?: "memory"
             val payload = if (activeWriter != null && stripResult != null) {
                 when (val committed = activeWriter.finish(strippedBytes, totalWire, SPILL_TO_DISK_THRESHOLD_BYTES)) {
-                    is AssSidecarDiskCache.CommitResult.CachedOnDisk ->
+                    is AssSidecarDiskCache.CommitResult.CachedOnDisk -> {
+                        cacheOutcome = "disk-cached"
                         ReplayPayload.OnDisk(committed.file, committed.length)
-                    is AssSidecarDiskCache.CommitResult.TempOnDisk ->
+                    }
+                    is AssSidecarDiskCache.CommitResult.TempOnDisk -> {
+                        cacheOutcome = "disk-spill:cap_or_staging"
                         ReplayPayload.OnDisk(committed.file, committed.length) {
                             releaseSpill(committed.file)
                         }
-                    is AssSidecarDiskCache.CommitResult.SmallInMemory ->
+                    }
+                    is AssSidecarDiskCache.CommitResult.SmallInMemory -> {
+                        cacheOutcome = "memory:unpersisted"
                         ReplayPayload.InMemory(committed.bytes)
+                    }
                 }
             } else {
                 activeWriter?.abort()
-                spillingSink!!.toReplayPayload()
+                spillingSink!!.toReplayPayload().also { result ->
+                    if (result is ReplayPayload.OnDisk && initialCacheSkipReason == null) {
+                        cacheOutcome = "disk-spill"
+                    }
+                }
             }
 
             if (totalWire >= LOG_ASS_WIRE_THRESHOLD_BYTES || strippedBytes >= SPILL_TO_DISK_THRESHOLD_BYTES) {
                 val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                val backing = if (payload is ReplayPayload.OnDisk) "disk" else "memory"
                 val fontsSummary = stripResult?.let {
                     "${it.decodedFontCount} fonts (${it.decodedFontBytes / (1024 * 1024)} MiB) + "
                 }.orEmpty()
                 Log.i(
                     SUBTITLE_LOAD_TAG,
                     "ASS stream loaded: ${totalWire / (1024 * 1024)} MiB wire -> " +
-                        "$fontsSummary${formatScriptSize(strippedBytes)} script ($backing) in ${elapsedMs}ms",
+                        "$fontsSummary${formatScriptSize(strippedBytes)} script " +
+                        "($cacheOutcome, stableId=${stableCacheIdentity != null}) in ${elapsedMs}ms",
                 )
             }
             payload

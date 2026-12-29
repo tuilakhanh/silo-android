@@ -393,7 +393,7 @@ final class AssInlineFontExtractor {
         private static final int INITIAL_STRIPPED_CAP = 32 * 1024;
         private static final int SINK_STAGE_CAP = 64 * 1024;
         private static final int INITIAL_LINE_CAP = 256;
-        private static final int MAX_RETAINED_LINE_CAP = 64 * 1024;
+        private static final int MAX_RETAINED_LINE_CAP = 1024 * 1024;
         private static final int MAX_SINGLE_LINE_BYTES = 16 * 1024 * 1024;
         private static final int INITIAL_FONT_CAP = 64 * 1024;
         private static final int LINEAR_FONT_GROWTH_THRESHOLD = 2 * 1024 * 1024;
@@ -527,6 +527,8 @@ final class AssInlineFontExtractor {
             if (inFontsSection && currentFontName != null) {
                 flushFont();
             }
+            lineBuf = new byte[0];
+            decodedBuf = new byte[0];
         }
 
         private void flushStrippedSink() throws IOException {

@@ -82,6 +82,7 @@ internal class StreamingAssExtractor(
                 pendingLen = 0
             }
             parsedComplete = true
+            pendingLine = ByteArray(0)
             sink.finish()
             org.siloserver.silo.common.player.SubDiag.log(
                 "streaming ASS complete bytes=$fedStreamOffset",
@@ -185,7 +186,7 @@ internal class StreamingAssExtractor(
 
     override fun release() {
         pendingLen = 0
-        shrinkPendingIfOversized()
+        pendingLine = ByteArray(0)
     }
 
     private fun appendPendingOrThrow(src: ByteArray, off: Int, len: Int) {
@@ -217,7 +218,7 @@ internal class StreamingAssExtractor(
     private companion object {
         const val READ_BUFFER_BYTES = 128 * 1024
         const val INITIAL_PENDING_LINE_BYTES = 16 * 1024
-        const val MAX_RETAINED_PENDING_LINE_BYTES = 256 * 1024
+        const val MAX_RETAINED_PENDING_LINE_BYTES = 2 * 1024 * 1024
         const val MAX_SINGLE_LINE_BYTES = 16 * 1024 * 1024
 
         /**

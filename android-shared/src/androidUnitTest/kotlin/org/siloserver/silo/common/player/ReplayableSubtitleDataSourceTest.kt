@@ -18,6 +18,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.siloserver.silo.common.player.subtitle.AssSidecarDiskCache
 import org.siloserver.silo.libass.LibassBridge
+import org.siloserver.silo.model.playback.PlayerSubtitleInfo
 
 @RunWith(RobolectricTestRunner::class)
 class ReplayableSubtitleDataSourceTest {
@@ -227,7 +228,117 @@ class ReplayableSubtitleDataSourceTest {
         }
     }
 
-    private fun passThroughStripper(sink: OutputStream): LibassBridge.InlineFontStreamStripper =
+    @Test
+    fun `cross-session disk cache hits across rotating stream session URLs via stableCacheIdentity`() {
+        val cacheRoot = Files.createTempDirectory("silo-ass-cross-session-test").toFile()
+        try {
+            val payload = ByteArray(10_000) { idx -> ('a'.code + (idx % 26)).toByte() }
+            val headers = mapOf("ETag" to listOf("\"ep10-v1\""))
+            val stableId = "https://silo.local|file:7897:subtitle:0"
+            val cache = AssSidecarDiskCache(
+                cacheRoot = cacheRoot,
+                minCacheableWireBytes = 1024L,
+                usableSpaceProvider = { 10L * 1024L * 1024L * 1024L },
+            )
+
+            // Session 1: downloads, strips, and persists fonts + script to disk cache.
+            val upstream1 = RecordingDataSourceFactory(payload, headers = headers)
+            val factory1 = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = upstream1,
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, observer ->
+                    passThroughStripper(sink, observer, decodedFont = "Embedded.ttf" to byteArrayOf(7, 8, 9))
+                },
+                diskCache = cache,
+                cachedFontReceiverFactory = { LibassBridge.FontReceiver { _, _ -> true } },
+                stableCacheIdentity = stableId,
+            )
+            val session1Uri = Uri.parse("https://silo.local/api/v2/stream/session-111/subtitles/0.ass?st=sigA")
+            factory1.createDataSource().run {
+                open(DataSpec(session1Uri))
+                assertContentEquals(payload, readAll())
+                close()
+            }
+            assertEquals(payload.size.toLong(), upstream1.bytesRead)
+
+            // Session 2: brand new factory & session URL with rotated token -> disk cache HIT, 0 body bytes read.
+            val upstream2 = RecordingDataSourceFactory(payload, headers = headers)
+            val replayedFonts = mutableListOf<String>()
+            val factory2 = ReplayableSubtitleDataSourceFactory(
+                upstreamFactory = upstream2,
+                maxBytes = 10L * 1024L * 1024L,
+                inlineFontStripperFactory = { sink, observer -> passThroughStripper(sink, observer) },
+                diskCache = cache,
+                cachedFontReceiverFactory = {
+                    LibassBridge.FontReceiver { name, _ ->
+                        replayedFonts += name
+                        true
+                    }
+                },
+                stableCacheIdentity = stableId,
+            )
+            val session2Uri = Uri.parse("https://silo.local/api/v2/stream/session-222/subtitles/0.ass?st=sigB")
+            factory2.createDataSource().run {
+                open(DataSpec(session2Uri))
+                assertContentEquals(payload, readAll())
+                close()
+            }
+            assertEquals(0L, upstream2.bytesRead, "Cache hit must skip reading upstream response body")
+            assertEquals(listOf("Embedded.ttf"), replayedFonts)
+
+            // Fallback URI key also strips Silo's signed `st=` token when stableIdentity is absent.
+            val uriKeyA = AssSidecarDiskCache.cacheKey(
+                Uri.parse("https://silo.local/api/v2/stream/fixed/subtitles/0.ass?st=aaa"),
+                headers,
+                payload.size.toLong(),
+            )
+            val uriKeyB = AssSidecarDiskCache.cacheKey(
+                Uri.parse("https://silo.local/api/v2/stream/fixed/subtitles/0.ass?st=bbb"),
+                headers,
+                payload.size.toLong(),
+            )
+            assertNotNull(uriKeyA)
+            assertEquals(uriKeyA, uriKeyB)
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `subtitleCacheIdentities derives stable server-scoped identities for sidecar tracks`() {
+        val rows = listOf(
+            PlayerSubtitleInfo(
+                index = 0,
+                url = "/api/v2/stream/sess-1/subtitles/0.ass?st=tok",
+                serverTrackId = "file:7897:subtitle:0",
+            ),
+            PlayerSubtitleInfo(
+                index = 1,
+                url = "/api/v2/stream/sess-1/subtitles/1.ass",
+                downloadId = 42,
+            ),
+            PlayerSubtitleInfo(
+                index = 2,
+                url = "/api/v2/stream/sess-1/subtitles/2.ass",
+            ),
+        )
+        val identities = subtitleCacheIdentities(rows, "https://Silo.Local:8443/app")
+        assertEquals(
+            mapOf(
+                "https://Silo.Local:8443/app/api/v2/stream/sess-1/subtitles/0.ass?st=tok" to
+                    "https://silo.local:8443|file:7897:subtitle:0",
+                "https://Silo.Local:8443/app/api/v2/stream/sess-1/subtitles/1.ass" to
+                    "https://silo.local:8443|download:42",
+            ),
+            identities,
+        )
+    }
+
+    private fun passThroughStripper(
+        sink: OutputStream,
+        observer: LibassBridge.FontReceiver? = null,
+        decodedFont: Pair<String, ByteArray>? = null,
+    ): LibassBridge.InlineFontStreamStripper =
         object : LibassBridge.InlineFontStreamStripper {
             private var written = 0L
 
@@ -243,7 +354,14 @@ class ReplayableSubtitleDataSourceTest {
 
             override fun finishToSink(): LibassBridge.StripResult {
                 sink.flush()
-                return LibassBridge.StripResult(written, 0, 0L, false)
+                var fontCount = 0
+                var fontBytes = 0L
+                if (decodedFont != null) {
+                    observer?.addFont(decodedFont.first, decodedFont.second)
+                    fontCount = 1
+                    fontBytes = decodedFont.second.size.toLong()
+                }
+                return LibassBridge.StripResult(written, fontCount, fontBytes, false)
             }
         }
 }
@@ -253,6 +371,7 @@ private class RecordingDataSourceFactory(
     val headers: Map<String, List<String>> = mapOf("ETag" to listOf("\"subtitle\"")),
 ) : DataSource.Factory {
     var openCount = 0
+    var bytesRead = 0L
 
     override fun createDataSource(): DataSource = object : DataSource {
         private var uri: Uri? = null
@@ -278,6 +397,7 @@ private class RecordingDataSourceFactory(
             val count = minOf(length, limit - position)
             payload.copyInto(buffer, offset, position, position + count)
             position += count
+            bytesRead += count
             return count
         }
 

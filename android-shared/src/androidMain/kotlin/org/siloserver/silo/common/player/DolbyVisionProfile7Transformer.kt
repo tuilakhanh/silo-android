@@ -50,6 +50,8 @@ internal data class SiloMediaTransformTag(
     val parallelRanges: Boolean = false,
     /** Where to fetch the attached fonts of each ASS sidecar on the item, by the sidecar's URI. */
     val subtitleFontBundles: Map<String, String> = emptyMap(),
+    /** Stable server-scoped track identity (`origin|serverTrackId`) per sidecar URI for cross-session ASS disk caching. */
+    val subtitleCacheIdentities: Map<String, String> = emptyMap(),
 )
 
 internal open class DolbyVisionTransformException(
